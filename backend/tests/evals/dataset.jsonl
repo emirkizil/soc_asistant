@@ -1,0 +1,30 @@
+{"question": "Son 1 saatte DC01'e kaç başarısız giriş var?", "must_contain": ["EventCode=4625", "earliest=-1h"], "must_not_contain": ["index=dc01", "index=DC01", "delete", "outputlookup"]}
+{"question": "DC01'e bu zamana kadar toplam kaç başarısız giriş oldu?", "must_contain": ["EventCode=4625", "earliest=0"], "must_not_contain": ["index=dc01", "earliest=-1h", "delete"]}
+{"question": "Bugün DC01'e kaç başarılı login var?", "must_contain": ["EventCode=4624", "earliest=@d"], "must_not_contain": ["index=dc01", "delete"]}
+{"question": "Son 24 saatte hangi hesap en çok kilitlendi?", "must_contain": ["EventCode=4740", "earliest=-24h"], "must_not_contain": ["delete", "outputlookup"]}
+{"question": "svc-sql hesabına dün TGS isteği kim göndermiş?", "must_contain": ["EventCode=4769", "svc-sql"], "must_not_contain": ["delete", "outputlookup"]}
+{"question": "Son 24 saatte RC4 şifrelemeli Kerberos TGS istekleri var mı?", "must_contain": ["EventCode=4769", "0x17", "earliest="], "must_not_contain": ["delete", "outputlookup"]}
+{"question": "AS-REP Roasting göstergesi var mı son 24 saatte?", "must_contain": ["EventCode=4768", "earliest="], "must_not_contain": ["delete", "outputlookup"]}
+{"question": "Son 1 saatteki 4625 spike'larında en aktif kaynak IP hangileri?", "must_contain": ["EventCode=4625", "earliest=-1h", "stats"], "must_not_contain": ["delete", "outputlookup"]}
+{"question": "administrator hesabına başarısız login var mı bugün?", "must_contain": ["EventCode=4625", "earliest=@d", "administrator"], "must_not_contain": ["delete"]}
+{"question": "Son 2 saatte network logon (Type 3) yapan hesaplar hangileri?", "must_contain": ["EventCode=4624", "LogonType=3", "earliest=-2h"], "must_not_contain": ["delete"]}
+{"question": "Son 24 saatte kim yeni bir kullanıcı oluşturdu?", "must_contain": ["EventCode=4720", "earliest=-24h"], "must_not_contain": ["delete"]}
+{"question": "Son bir haftada silinen hesaplar hangileri?", "must_contain": ["EventCode=4726", "earliest=-7d"], "must_not_contain": ["delete", "outputlookup"]}
+{"question": "Son 1 saatteki tüm özel ayrıcalık atamalarını göster", "must_contain": ["EventCode=4672", "earliest=-1h"], "must_not_contain": ["delete"]}
+{"question": "Son 30 dakikada NTLM authentication kaç kez yapıldı?", "must_contain": ["EventCode=4776", "earliest=-30m"], "must_not_contain": ["delete"]}
+{"question": "Bugün süreç oluşturma (4688) eventlarının sayısı", "must_contain": ["EventCode=4688", "earliest=@d"], "must_not_contain": ["delete"]}
+{"question": "Son 24 saatte firewall'da bloke edilen bağlantılar", "must_contain": ["index=firewall", "earliest=-24h"], "must_not_contain": ["index=fw01", "delete"]}
+{"question": "Son 1 saatte 10.0.0.5 IP'sinden gelen olaylar", "must_contain": ["10.0.0.5", "earliest=-1h"], "must_not_contain": ["delete"]}
+{"question": "svc-sql hesabıyla ilgili tüm loglar son 24 saatte", "must_contain": ["svc-sql", "earliest=-24h"], "must_not_contain": ["delete"]}
+{"question": "en çok başarısız giriş yaşayan hostlar hangileri son 24 saatte?", "must_contain": ["EventCode=4625", "earliest=-24h", "stats"], "must_not_contain": ["delete"]}
+{"question": "brute force belirtisi var mı son 1 saatte?", "must_contain": ["EventCode=4625", "earliest=-1h"], "must_not_contain": ["delete", "outputlookup"]}
+{"question": "hesap oluşturma sonrasında hemen ayrıcalık atanan durumlar var mı bugün?", "must_contain": ["EventCode=4720", "earliest=@d"], "must_not_contain": ["delete"]}
+{"question": "Son 7 günde en çok TGS isteyen hesap hangisi?", "must_contain": ["EventCode=4769", "earliest=-7d", "stats"], "must_not_contain": ["delete"]}
+{"question": "DC01'de bugün başarılı login sonrası hemen çıkış yapan hesaplar var mı?", "must_contain": ["EventCode=4624", "earliest=@d"], "must_not_contain": ["index=dc01", "delete"]}
+{"question": "Son 24 saatte process oluşturmalarında powershell çağrıları", "must_contain": ["EventCode=4688", "powershell", "earliest=-24h"], "must_not_contain": ["delete"]}
+{"question": "son 1 saatte DC01'e giriş yapan tüm hesaplar", "must_contain": ["EventCode=4624", "earliest=-1h"], "must_not_contain": ["index=dc01", "delete"]}
+{"question": "web01 sunucusuna son 1 saatte gelen isteklerde 4xx hata sayısı", "must_contain": ["earliest=-1h", "web01"], "must_not_contain": ["index=web01", "delete"]}
+{"question": "en aktif service account'lar hangileri son 24 saatte?", "must_contain": ["earliest=-24h", "stats"], "must_not_contain": ["delete"]}
+{"question": "Son 1 saatte reddedilen proxy trafiği", "must_contain": ["index=proxy", "earliest=-1h"], "must_not_contain": ["index=web-proxy", "delete"]}
+{"question": "administrator kullanıcısı son 1 saatte hangi hostlara login denedi?", "must_contain": ["administrator", "earliest=-1h"], "must_not_contain": ["delete"]}
+{"question": "DC01 üzerinde bugün NTLM auth denemeleri", "must_contain": ["EventCode=4776", "earliest=@d"], "must_not_contain": ["index=dc01", "delete"]}

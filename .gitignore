@@ -1,0 +1,76 @@
+# ==========================================================================
+# SIRLAR — asla commit edilmez
+# ==========================================================================
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Claude Code yerel ayarları — izin listesinde çalıştırılmış komutlar
+# (dolayısıyla token/IP gibi değerler) birikebilir.
+.claude/settings.local.json
+
+# ==========================================================================
+# ÇALIŞMA ZAMANI VERİSİ
+# schema_cache.json gerçek index/hostname listesini (iç ağ topolojisi) tutar.
+# soc_assistant.db kullanıcı parola hash'i + şifreli Splunk token'ı tutar.
+# ==========================================================================
+schema_cache.json
+backend/schema_cache.json
+*.db
+*.sqlite
+*.sqlite3
+
+# ==========================================================================
+# Python
+# ==========================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# ==========================================================================
+# Node / frontend
+# ==========================================================================
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ==========================================================================
+# Editör / işletim sistemi
+# ==========================================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ==========================================================================
+# Eval çıktıları (ortama özgü sonuçlar, gerçek log değeri içerebilir)
+# ==========================================================================
+backend/tests/evals/results/
+*_eval_output.json

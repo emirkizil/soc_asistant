@@ -1,0 +1,10 @@
+{"question": "Son 1 saatte DC01'e kaç başarısız giriş oldu?", "reference_spl": "index=main host=DC01 EventCode=4625 earliest=-1h | stats count", "expected": {"row_count": 1}}
+{"question": "Son 24 saatte 4769 EventCode'unda RC4 (0x17) şifreli TGS isteği var mı?", "reference_spl": "index=main EventCode=4769 TicketEncryptionType=0x17 earliest=-24h | stats count by Account_Name", "expected": {"min_row_count": 0}}
+{"question": "Son 1 saatte DC01'e başarılı giriş sayısı", "reference_spl": "index=main host=DC01 EventCode=4624 earliest=-1h | stats count", "expected": {"row_count": 1}}
+{"question": "Son 24 saatte en çok başarısız giriş yaşayan hostlar", "reference_spl": "index=main EventCode=4625 earliest=-24h | stats count by ComputerName | sort - count", "expected": {"min_row_count": 0}}
+{"question": "Son 30 dakikada NTLM auth denemesi", "reference_spl": "index=main EventCode=4776 earliest=-30m | stats count", "expected": {"row_count": 1}}
+{"question": "Son 24 saatte hesap kilitlenme olayları", "reference_spl": "index=main EventCode=4740 earliest=-24h | stats count by Account_Name", "expected": {"min_row_count": 0}}
+{"question": "Son 7 günde en aktif service account'lar (4769 isteklerine göre)", "reference_spl": "index=main EventCode=4769 earliest=-7d | stats count by ServiceName | sort - count", "expected": {"min_row_count": 0}}
+{"question": "Son 24 saatte yeni oluşturulan hesaplar", "reference_spl": "index=main EventCode=4720 earliest=-24h | stats count by TargetUserName", "expected": {"min_row_count": 0}}
+{"question": "Firewall index'inde son 1 saatte bloke edilen bağlantı sayısı", "reference_spl": "index=firewall earliest=-1h | stats count", "expected": {"row_count": 1}}
+{"question": "Son 24 saatte bugün özel ayrıcalık atanan hesaplar", "reference_spl": "index=main EventCode=4672 earliest=-24h | stats count by Account_Name", "expected": {"min_row_count": 0}}

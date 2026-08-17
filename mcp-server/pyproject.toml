@@ -1,0 +1,17 @@
+# MCP server paketi (v3 rehberi Bölüm 14) — Claude Desktop için SOC tool sarmalayıcısı
+[project]
+name = "soc-assistant-mcp"
+version = "0.1.0"
+description = "AI SOC Assistant — MCP server (Splunk tool'larını Claude Desktop'a expose eder)"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.0.0",
+    # Backend çekirdek bağımlılıkları — mcp-server backend/app'i import eder
+    "httpx",
+    "pydantic",
+    "pydantic-settings",
+    "cryptography",
+    "sqlalchemy[asyncio]",
+    "aiosqlite",
+    "apscheduler",
+]

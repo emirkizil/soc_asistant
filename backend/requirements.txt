@@ -1,0 +1,19 @@
+# backend/requirements.txt — v3 rehberi Bölüm 17
+fastapi
+uvicorn[standard]
+sse-starlette        # /api/v1/ask SSE endpoint'i
+anthropic
+httpx
+pydantic
+pydantic-settings
+sqlalchemy[asyncio]
+greenlet             # sqlalchemy async için gerekli (import edilmez ama runtime'da lazım)
+aiosqlite            # dev
+asyncpg              # prod (Postgres)
+cryptography         # Fernet
+python-jose[cryptography]
+bcrypt               # passlib 1.7.4 + bcrypt 4.x uyumsuzluğu → direkt bcrypt
+python-dotenv
+apscheduler          # schema discovery arka plan job'ı
+pytest
+pytest-asyncio

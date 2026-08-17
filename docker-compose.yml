@@ -1,0 +1,38 @@
+# AI SOC Assistant — tek komut kurulum: docker compose up --build
+# Dev'de SQLite yeterlidir; db servisi prod/demo içindir (v3 Bölüm 15).
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: soc
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-soc}
+      POSTGRES_DB: soc_assistant
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U soc"]
+      interval: 5s
+      retries: 5
+
+  backend:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false          # .env yoksa da ayağa kalkar (503 ile uyarır)
+    environment:
+      DATABASE_URL: postgresql+asyncpg://soc:${DB_PASSWORD:-soc}@db:5432/soc_assistant
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
