@@ -64,6 +64,14 @@ class Settings(BaseSettings):
     elastic_api_key: str = ""
     elastic_verify_ssl: bool = True
 
+    # --- Hunting playbook'larının hedef index'i ---
+    # Playbook SPL'lerinde index adı SABİT YAZILMAZ; buradan gelir. Her kurumun
+    # index isimlendirmesi farklıdır — sabit `index=main` projeyi yalnızca tek
+    # bir kurulumda çalışır hâle getiriyordu (gerçek dünyada 7/7 playbook 0
+    # satır döndürdü çünkü Windows logları başka index'teydi).
+    # Virgülle birden fazla verilebilir: "winlog,main" → (index=winlog OR index=main)
+    hunt_index: str = "main"
+
     # --- Sınırlar — dinamik iterasyon bütçesi (Bölüm 8) ---
     max_iterations_quick: int = 2            # basit/tekil sorular
     max_iterations_deep: int = 8             # hunting / çok adımlı analiz

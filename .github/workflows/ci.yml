@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend:
+    name: Backend tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # Testler httpx.MockTransport kullanır — gerçek Splunk/Elastic/LLM
+      # erişimi GEREKMEZ. Bu değerler yalnızca config doğrulamasını geçmek için.
+      - name: Run tests
+        working-directory: backend
+        env:
+          SECRET_ENCRYPTION_KEY: 6S1nQ0rT7wU4zY6aC5eB8dX1fY2zA3bC5eB8dX1fY2w=
+          JWT_SECRET_KEY: ci-only-not-a-real-secret
+          DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          ANTHROPIC_API_KEY: sk-ant-ci-dummy
+        run: python -m pytest -q
+
+  frontend:
+    name: Frontend build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci || npm install
+
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Bu proje bir güvenlik aracı — repoya gerçek token/anahtar sızması
+      # kredibilite kaybıdır. .env.example yalnızca placeholder içermeli.
+      - name: Fail if real secrets are committed
+        run: |
+          set -e
+          fail=0
+
+          if git ls-files --error-unmatch .env >/dev/null 2>&1; then
+            echo "::error::.env repoya eklenmiş — .gitignore'da olmalı"
+            fail=1
+          fi
+
+          if grep -rEn "eyJ[A-Za-z0-9_-]{30,}\.[A-Za-z0-9_-]{20,}" \
+               --include="*.py" --include="*.md" --include="*.json" \
+               --include="*.yml" --include="*.yaml" --include=".env.example" \
+               . 2>/dev/null; then
+            echo "::error::JWT benzeri token bulundu"
+            fail=1
+          fi
+
+          if git ls-files | grep -E "schema_cache\.json|\.db$|settings\.local\.json"; then
+            echo "::error::Çalışma zamanı verisi commit edilmiş (iç ağ topolojisi / kimlik bilgisi sızabilir)"
+            fail=1
+          fi
+
+          exit $fail

@@ -13,7 +13,28 @@ biz yazmış olsak bile defense-in-depth ilkesi ihlal edilmez.
 from dataclasses import dataclass, field
 from typing import Literal
 
+from app.config import settings
+
 Severity = Literal["düşük", "orta", "yüksek", "kritik"]
+
+
+def render_index_clause(raw: str | None = None) -> str:
+    """`settings.hunt_index` → SPL index yan tümcesi.
+
+    Tek index  : "winlog"       → `index=winlog`
+    Çok index  : "winlog,main"  → `search (index=winlog OR index=main)`
+
+    Çoklu hâlde `search` öneki ZORUNLU: SPL Guard sorgunun `index=`, `search`
+    ya da `|` ile başlamasını şart koşuyor; `(index=...` ile başlayan sorgu
+    kendi guard'ımız tarafından reddedilirdi.
+    """
+    raw = settings.hunt_index if raw is None else raw
+    parts = [p.strip() for p in (raw or "").split(",") if p.strip()]
+    if not parts:
+        return "index=main"
+    if len(parts) == 1:
+        return f"index={parts[0]}"
+    return "search (" + " OR ".join(f"index={p}" for p in parts) + ")"
 
 
 @dataclass
@@ -22,11 +43,21 @@ class HuntingPlaybook:
     name: str                       # kullanıcı görür
     description: str                # tek cümle "ne arıyor"
     mitre_techniques: list[str]     # ["T1110", "T1558.003"]
-    spl: str                        # koşulacak SPL — HER ZAMAN earliest= içerir
+    spl_template: str               # `{index}` yer tutuculu SPL — HER ZAMAN earliest= içerir
     finding_threshold: int = 1      # >= bu kadar satır → "bulgu var"
     default_severity: Severity = "orta"
     escalate_if_over: int | None = None   # üzerine çıkılırsa şiddet "yüksek/kritik"a çekilir
     escalated_severity: Severity = "yüksek"
+
+    @property
+    def spl(self) -> str:
+        """Çalıştırılacak SPL — index config'ten çözülmüş hâli.
+
+        Property olarak durur ki `.env`'de `HUNT_INDEX` değiştiğinde yeniden
+        başlatma dışında bir işlem gerekmesin ve tüm çağrı yerleri (`scanner`,
+        `report`, testler) `p.spl` yazmaya devam edebilsin.
+        """
+        return self.spl_template.format(index=render_index_clause())
 
 
 # Playbook kataloğu — her satır bir hunting senaryosu.
@@ -37,9 +68,11 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         name="Başarısız Giriş Spike (Brute Force)",
         description="Son 1 saatte 4625 event'i yoğun olan (src_ip, hesap) çiftleri",
         mitre_techniques=["T1110"],
-        spl=("index=main EventCode=4625 earliest=-1h "
-             "| stats count by src_ip, Account_Name "
-             "| where count >= 5 | sort - count | head 20"),
+        spl_template=(
+            "{index} EventCode=4625 earliest=-1h "
+            "| stats count by src_ip, Account_Name "
+            "| where count >= 5 | sort - count | head 20"
+        ),
         finding_threshold=1,
         default_severity="orta",
         escalate_if_over=3,           # 3+ farklı hedef/kaynak → yüksek
@@ -51,9 +84,11 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         description="Service ticket'lar RC4-HMAC (0x17) ile — modern AD'de "
                     "zayıf şifreleme, olası Kerberoasting",
         mitre_techniques=["T1558.003"],
-        spl=("index=main EventCode=4769 TicketEncryptionType=0x17 earliest=-24h "
-             "| stats count by ServiceName, Account_Name "
-             "| where ServiceName!=\"krbtgt\" | sort - count"),
+        spl_template=(
+            "{index} EventCode=4769 TicketEncryptionType=0x17 earliest=-24h "
+            "| stats count by ServiceName, Account_Name "
+            "| where ServiceName!=\"krbtgt\" | sort - count"
+        ),
         finding_threshold=1,
         default_severity="yüksek",
         escalate_if_over=5,
@@ -65,8 +100,10 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         description="TGT istekleri RC4-HMAC (0x17) ile — preauth-yok hesaplarda "
                     "kırılabilir hash sızıntısı",
         mitre_techniques=["T1558.004"],
-        spl=("index=main EventCode=4768 TicketEncryptionType=0x17 earliest=-24h "
-             "| stats count by Account_Name | sort - count"),
+        spl_template=(
+            "{index} EventCode=4768 TicketEncryptionType=0x17 earliest=-24h "
+            "| stats count by Account_Name | sort - count"
+        ),
         finding_threshold=1,
         default_severity="yüksek",
     ),
@@ -76,9 +113,11 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         description="Son 1 saatte 5+ hesap kilitlendiyse — brute force ya da "
                     "policy sorunu",
         mitre_techniques=["T1110"],
-        spl=("index=main EventCode=4740 earliest=-1h "
-             "| stats count by TargetUserName, TargetDomainName "
-             "| sort - count"),
+        spl_template=(
+            "{index} EventCode=4740 earliest=-1h "
+            "| stats count by TargetUserName, TargetDomainName "
+            "| sort - count"
+        ),
         finding_threshold=5,
         default_severity="orta",
         escalate_if_over=10,
@@ -89,9 +128,11 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         name="Lateral Movement Göstergesi (Type 3 zinciri)",
         description="Son 2 saatte aynı hesabın 3+ farklı hosta network logon'u",
         mitre_techniques=["T1021"],
-        spl=("index=main EventCode=4624 LogonType=3 earliest=-2h "
-             "| stats dc(ComputerName) as hosts values(ComputerName) as host_list "
-             "by Account_Name | where hosts >= 3 | sort - hosts"),
+        spl_template=(
+            "{index} EventCode=4624 LogonType=3 earliest=-2h "
+            "| stats dc(ComputerName) as hosts values(ComputerName) as host_list "
+            "by Account_Name | where hosts >= 3 | sort - hosts"
+        ),
         finding_threshold=1,
         default_severity="yüksek",
         escalate_if_over=3,           # 3+ hesap yayılıyor → kritik
@@ -103,9 +144,11 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         description="Son 24 saatte oluşturulan hesap hemen ayrıcalıklı gruba "
                     "eklendiyse — persistence göstergesi",
         mitre_techniques=["T1136.002", "T1098"],
-        spl=("index=main (EventCode=4720 OR EventCode=4728 OR EventCode=4732) "
-             "earliest=-24h | stats values(EventCode) as codes count by TargetUserName "
-             "| where mvcount(codes)>=2"),
+        spl_template=(
+            "{index} (EventCode=4720 OR EventCode=4728 OR EventCode=4732) "
+            "earliest=-24h | stats values(EventCode) as codes count by TargetUserName "
+            "| where mvcount(codes)>=2"
+        ),
         finding_threshold=1,
         default_severity="yüksek",
     ),
@@ -115,9 +158,11 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         description="Son 24 saatte 4672 (özel ayrıcalık) — normalde admin dışında"
                     " görünmemeli, yeni ad = araştır",
         mitre_techniques=["T1078"],
-        spl=("index=main EventCode=4672 earliest=-24h "
-             "| stats count by Account_Name "
-             "| sort - count | head 20"),
+        spl_template=(
+            "{index} EventCode=4672 earliest=-24h "
+            "| stats count by Account_Name "
+            "| sort - count | head 20"
+        ),
         finding_threshold=1,
         default_severity="düşük",
         escalate_if_over=20,

@@ -6,7 +6,7 @@ Bu belge üç en yaygın katkı tipini açıklar:
 3. **Yeni LLM sağlayıcısı**
 
 Genel akış: fork → değişikliği yap → **test yaz** → PR aç. Testsiz PR
-şu an 264/264 olan suite'i kırma riski yaratır; kabul edilmez.
+şu an 271/271 olan suite'i kırma riski yaratır; kabul edilmez.
 
 ## Kurulum
 
@@ -16,7 +16,7 @@ cp .env.example .env       # test için değişkenleri doldur
 cd backend
 python -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/pytest -q         # 264/264 yeşil olmalı
+.venv/bin/pytest -q         # 271/271 yeşil olmalı
 ```
 
 Frontend değişikliği yapıyorsan:
@@ -108,9 +108,13 @@ HuntingPlaybook(
     name="PowerShell Empire Beacon Göstergesi",
     description="Sysmon EventCode 1'de -encodedcommand içeren süreçler",
     mitre_techniques=["T1059.001", "T1071.001"],
-    spl=("index=main sourcetype=XmlWinEventLog EventCode=1 "
-         "CommandLine=\"*-encodedcommand*\" earliest=-1h "
-         "| stats count by ComputerName, User, CommandLine | sort - count"),
+    # DİKKAT: index adını SABİT YAZMA. `{index}` yer tutucusu kullan —
+    # `HUNT_INDEX` ayarından çözülür, böylece playbook her kurulumda çalışır.
+    spl_template=(
+        "{index} sourcetype=XmlWinEventLog EventCode=1 "
+        "CommandLine=\"*-encodedcommand*\" earliest=-1h "
+        "| stats count by ComputerName, User, CommandLine | sort - count"
+    ),
     finding_threshold=1,
     default_severity="yüksek",
     escalate_if_over=3,
@@ -150,7 +154,7 @@ mevcut testlerdeki pattern'i takip et.
 
 1. Fork → feature branch
 2. Değişiklik + testler
-3. `pytest -q` → 264+ (senin testlerini de ekleyerek) yeşil
+3. `pytest -q` → 271+ (senin testlerini de ekleyerek) yeşil
 4. PR aç, açıklamada:
    - Ne değişti (1 paragraf)
    - Neden gerekti (1 paragraf)

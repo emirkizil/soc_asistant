@@ -4,7 +4,7 @@ import pytest
 
 from app.api.deps import get_llm, get_siem
 from app.config import settings
-from app.hunting.playbooks import PLAYBOOKS, by_id
+from app.hunting.playbooks import PLAYBOOKS, by_id, render_index_clause
 from app.hunting.scanner import (
     PlaybookFinding,
     _run_one_playbook,
@@ -74,6 +74,54 @@ class FakeLLM(LLMProvider):
 # ===========================================================================
 # Playbook katalog testleri
 # ===========================================================================
+
+class TestHuntIndexConfig:
+    """Playbook index'i config'ten gelir — sabit `index=main` DEĞİL.
+
+    Gerçek dünya sorunu: playbook'lara `index=main` gömülüydü, dolayısıyla
+    Windows logları başka index'te olan her kurulumda 7/7 playbook sessizce
+    0 satır döndürüyordu. Ürün yalnızca tek bir Splunk kurulumunda çalışıyordu.
+    """
+
+    def test_tek_index_render(self):
+        assert render_index_clause("winlog") == "index=winlog"
+
+    def test_coklu_index_search_onekiyle_render(self):
+        # `search` öneki ZORUNLU — guard `(index=` ile başlayan sorguyu reddeder
+        out = render_index_clause("winlog,main")
+        assert out == "search (index=winlog OR index=main)"
+
+    def test_bosluklu_liste_temizlenir(self):
+        assert render_index_clause(" wineventlog , main ") == \
+               "search (index=wineventlog OR index=main)"
+
+    def test_bos_deger_main_e_duser(self):
+        assert render_index_clause("") == "index=main"
+        assert render_index_clause("   ") == "index=main"
+
+    def test_playbooklarda_sabit_index_main_yok(self):
+        """Regresyon: kimse tekrar `index=main` gömmesin."""
+        for p in PLAYBOOKS:
+            assert "index=main" not in p.spl_template, \
+                f"{p.id} SPL'inde sabit index var — `{{index}}` kullan"
+            assert "{index}" in p.spl_template, \
+                f"{p.id} `{{index}}` yer tutucusu içermiyor"
+
+    def test_config_degisince_spl_degisir(self, monkeypatch):
+        monkeypatch.setattr(settings, "hunt_index", "winlog")
+        assert PLAYBOOKS[0].spl.startswith("index=winlog ")
+        monkeypatch.setattr(settings, "hunt_index", "a,b")
+        assert PLAYBOOKS[0].spl.startswith("search (index=a OR index=b) ")
+
+    def test_tum_render_varyantlari_guarddan_gecer(self, monkeypatch):
+        """Kendi playbook'umuz kendi guard'ımıza takılmamalı."""
+        from app.security.spl_guard import check_query
+        for cfg in ["main", "winlog", "winlog,main", "a, b , c"]:
+            monkeypatch.setattr(settings, "hunt_index", cfg)
+            for p in PLAYBOOKS:
+                v = check_query(p.spl)
+                assert v.allowed, f"HUNT_INDEX={cfg} → {p.id} reddedildi: {v.reason}"
+
 
 class TestPlaybookCatalog:
     def test_yedi_playbook_var(self):

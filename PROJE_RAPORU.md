@@ -54,7 +54,7 @@ bulguları renklendiren, LLM ile konsolide SOC brifingi yazan, MITRE ATT&CK
 heatmap ve **indirilebilir Markdown rapor** üreten hazır bir hunting motoru.
 
 **Ölçülebilir kalite:**
-- 264 test (backend), MockTransport ile ağ trafiği yok
+- 271 test (backend), MockTransport ile ağ trafiği yok
 - Statik SPL eval: %70 doğruluk (`llama3.1:8b`, 30 soru)
 - Execution eval: %90 doğruluk (gerçek Splunk'ta, 10 soru)
 
@@ -189,7 +189,7 @@ soc_asistant/
 │   │   └── schemas/                   Pydantic request/response
 │   │       ├── ask.py, auth.py, connect.py, common.py, history.py
 │   │
-│   ├── tests/                         264 test
+│   ├── tests/                         271 test
 │   │   ├── conftest.py                autouse: in-memory SQLite + cache reset
 │   │   ├── test_security.py           SPLGuard + Masker + Framing (40)
 │   │   ├── test_adapters.py           Splunk MockTransport (30)
@@ -732,12 +732,35 @@ class HuntingPlaybook:
     name: str
     description: str
     mitre_techniques: list[str]              # ["T1558.003"]
-    spl: str                                  # earliest= içermeli
+    spl_template: str                         # `{index}` yer tutuculu, earliest= içermeli
     finding_threshold: int = 1                # ≥ bu → is_finding
     default_severity: Severity                # "düşük"|"orta"|"yüksek"|"kritik"
     escalate_if_over: int | None              # bu üstünde şiddet yükselir
     escalated_severity: Severity              # yükselince ne olacak
+
+    @property
+    def spl(self) -> str:                     # index config'ten çözülmüş hâli
+        return self.spl_template.format(index=render_index_clause())
 ```
+
+**Index neden config'ten geliyor:** playbook'lara başlangıçta `index=main`
+gömülüydü. Sonuç: proje yalnızca tek bir Splunk kurulumunda çalışıyordu.
+Gerçek kullanımda 7/7 playbook 0 satır döndürdü çünkü Windows logları başka
+index'teydi — ve bu **sessiz** bir başarısızlıktı: kullanıcı "bulgu yok"
+raporu aldı, oysa hiç bakılmamıştı. Yanlış index hata vermez, boş döner.
+
+`HUNT_INDEX` virgülle çoklu değer alır. Render kuralı:
+
+| `HUNT_INDEX` | Üretilen |
+|---|---|
+| `main` | `index=main` |
+| `winlog` | `index=winlog` |
+| `winlog,main` | `search (index=winlog OR index=main)` |
+
+Çoklu hâlde `search` öneki **zorunlu**: SPL Guard sorgunun `index=`, `search`
+ya da `|` ile başlamasını şart koşar; `(index=...` ile başlayan sorgu kendi
+guard'ımız tarafından reddedilirdi. Test bunu dört yapılandırmada doğrular
+(`TestHuntIndexConfig::test_tum_render_varyantlari_guarddan_gecer`).
 
 ### 8.2 Yedi Hazır Playbook
 
@@ -1039,7 +1062,7 @@ Kurulum: `~/.config/claude/claude_desktop_config.json`'a `mcpServers` girişi
 
 ## 14. Test Stratejisi
 
-### 14.1 Kırılım — 264 test
+### 14.1 Kırılım — 271 test
 
 | Kategori | Test | Kapsam |
 |---|---|---|
@@ -1248,7 +1271,7 @@ adı tablosu + 0 satır dönerse `_detect_field_name_mistakes` yakalayıcı ipuc
 
 ## Kapanış
 
-Rehberdeki 5 fazın 5'i tamamlandı. 264/264 test yeşil. Statik %70 + execution
+Rehberdeki 5 fazın 5'i tamamlandı. 271/271 test yeşil. Statik %70 + execution
 %90 SPL doğruluğu ölçüldü. Sistem `docker compose up` ile tek komutta ayağa
 kalkıyor, gerçek Splunk instance'ıyla lab'da doğrulandı, Claude Desktop'a
 MCP üzerinden bağlanabilir.

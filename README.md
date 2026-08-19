@@ -61,6 +61,17 @@ docker compose up --build
 Arayüzden **kayıt ol** → **giriş yap** → **Ayarlar** ile Splunk'ı bağla
 (veya `.env`'de doğrudan `SPLUNK_BASE_URL` + `SPLUNK_TOKEN` tanımla) → soru sor.
 
+> **`HUNT_INDEX`'i ayarlamayı unutma.** Hunting playbook'ları bu index'i tarar
+> ve varsayılanı `main`'dir. Windows Security logların başka bir index'teyse
+> playbook'lar sessizce 0 satır döndürür — "bulgu yok" raporu alırsın ama
+> aslında hiç bakılmamıştır. Hangi index olduğunu Splunk'ta şöyle bulursun:
+>
+> ```
+> | tstats count where index=* by index, sourcetype
+> ```
+>
+> Birden fazla index için virgülle ayır: `HUNT_INDEX=winlog,main`
+
 ## Mimari
 
 ```
@@ -135,7 +146,7 @@ uçtan uca sorgu yaşam döngüsü + rehber uyum tablosu).
 ```bash
 cd backend
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
-.venv/Scripts/python -m pytest -v          # 264/264
+.venv/Scripts/python -m pytest -v          # 271/271
 ```
 
 ## Katkı
