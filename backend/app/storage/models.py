@@ -106,3 +106,29 @@ class SIEMConnection(Base):
     verify_ssl: Mapped[bool] = mapped_column(Boolean, default=True)
     default_index: Mapped[str] = mapped_column(String(100), default="main")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class CustomPlaybook(Base):
+    """Kullanıcının eklediği özel hunting kuralı (playbook).
+
+    GÜVENLİK: `spl_template` kullanıcının yazdığı SPL'dir. Kaydedilmeden ÖNCE
+    SPL Guard'dan (regex + AST + fail-closed) geçirilir (`api/v1/playbooks.py`);
+    çalışırken de her playbook gibi `_run_one_playbook` içinde tekrar denetlenir
+    (defense-in-depth). `user_id` ile scope'lanır — bir kullanıcı yalnızca kendi
+    kurallarını görür, listeler, siler ve koşturur.
+    """
+    __tablename__ = "custom_playbooks"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(String(64),
+                                          ForeignKey("users.id", ondelete="CASCADE"),
+                                          index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(String(1000), default="")
+    mitre_techniques: Mapped[list] = mapped_column(JSON, default=list)
+    spl_template: Mapped[str] = mapped_column(String(4000))
+    finding_threshold: Mapped[int] = mapped_column(Integer, default=1)
+    default_severity: Mapped[str] = mapped_column(String(20), default="orta")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(),
+                                                  index=True)

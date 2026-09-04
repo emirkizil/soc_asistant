@@ -84,17 +84,26 @@ DOĞRU sorgu: index=web earliest=-3h | stats count by sourcetype, host
 Bu bölümdeki eşleştirmeler tavsiye değil, uyulması gereken kurallardır.
 
 ### Zaman aralığı — kullanıcının ifadesini birebir haritala
-Sorguda her zaman `earliest=` (ve gerekirse `latest=`) olmalı, AMA değeri
-kullanıcı ne dediyse ona göre seç — refleks olarak `-1h` YAZMA:
+Sorguda her zaman `earliest=` olmalı, AMA değeri kullanıcı ne dediyse ona göre
+seç — refleks olarak `-1h` YAZMA:
 
 | Kullanıcının ifadesi | Kullanılacak aralık |
 |---|---|
 | "bu zamana kadar", "toplam", "tüm zaman", "hiç oldu mu", "en son ne zaman" | `earliest=0` (all-time) |
-| "bugün" | `earliest=@d` |
+| "bugün" | `earliest=@d` (latest YOK) |
 | "dün" | `earliest=-1d@d latest=@d` |
 | "bu hafta" | `earliest=@w0` |
-| "son 1 saat / 24 saat / 7 gün / 30 gün" | `earliest=-1h` / `-24h` / `-7d` / `-30d` |
+| "son 1 saat / 24 saat / 7 gün / 30 gün" | `earliest=-1h` / `-24h` / `-7d` / `-30d` — **latest EKLEME** |
 | Zamana dair hiçbir ipucu yok, belirsiz | `earliest=-24h` (varsayılan) |
+
+⚠️ **`latest=@d` TUZAĞI:** `@d` "bugünün BAŞLANGICI" (gece yarısı) demektir.
+`earliest=-24h latest=@d` yazarsan BUGÜN olan olayları HARİÇ tutarsın —
+"son 24 saat" sorgusunda en sık 0-sonuç sebebi budur. "Son N saat/gün" için
+`latest` HİÇ EKLEME; şu ana kadar bakmak istiyorsan `latest=now` yaz, asla
+`latest=@d` değil.
+
+  ❌ YANLIŞ:  index=main EventCode=4625 earliest=-24h latest=@d | stats count by IpAddress
+  ✅ DOĞRU:   index=main EventCode=4625 earliest=-24h | stats count by IpAddress
 
 **"toplam" ya da "bu zamana kadar" görürsen `-1h` KULLANMA**, `earliest=0` kullan.
 

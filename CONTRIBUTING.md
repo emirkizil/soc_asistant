@@ -6,7 +6,7 @@ Bu belge üç en yaygın katkı tipini açıklar:
 3. **Yeni LLM sağlayıcısı**
 
 Genel akış: fork → değişikliği yap → **test yaz** → PR aç. Testsiz PR
-şu an 271/271 olan suite'i kırma riski yaratır; kabul edilmez.
+şu an 289/289 olan suite'i kırma riski yaratır; kabul edilmez.
 
 ## Kurulum
 
@@ -16,7 +16,7 @@ cp .env.example .env       # test için değişkenleri doldur
 cd backend
 python -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/pytest -q         # 271/271 yeşil olmalı
+.venv/bin/pytest -q         # 289/289 yeşil olmalı
 ```
 
 Frontend değişikliği yapıyorsan:
@@ -154,7 +154,7 @@ mevcut testlerdeki pattern'i takip et.
 
 1. Fork → feature branch
 2. Değişiklik + testler
-3. `pytest -q` → 271+ (senin testlerini de ekleyerek) yeşil
+3. `pytest -q` → 289+ (senin testlerini de ekleyerek) yeşil
 4. PR aç, açıklamada:
    - Ne değişti (1 paragraf)
    - Neden gerekti (1 paragraf)

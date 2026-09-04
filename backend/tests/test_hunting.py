@@ -395,3 +395,117 @@ class TestHuntEndpoint:
             assert "Tam brifing." in body
         finally:
             app.dependency_overrides.clear()
+
+
+# ===========================================================================
+# Özel playbook (kullanıcı kuralı) — GÜVENLİK + izolasyon
+#
+# Kullanıcının eklediği kural = kullanıcının yazdığı SPL. Kaydedilmeden önce
+# tam SPL Guard'dan geçmeli, ve bir kullanıcı yalnızca KENDİ kurallarını
+# görebilmeli/silebilmeli.
+# ===========================================================================
+
+class TestCustomPlaybooks:
+    async def _client(self):
+        transport = httpx.ASGITransport(app=app)
+        return httpx.AsyncClient(transport=transport, base_url="http://t")
+
+    async def _auth(self, c, username):
+        await c.post("/api/v1/auth/register",
+                     json={"username": username, "password": "TesterPass1!"})
+        r = await c.post("/api/v1/auth/login",
+                         json={"username": username, "password": "TesterPass1!"})
+        return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+    async def test_gecerli_kural_eklenir_ve_listede_gorunur(self):
+        app.dependency_overrides[get_siem] = lambda: FakeSIEM({})
+        try:
+            async with await self._client() as c:
+                h = await self._auth(c, "cp_user1")
+                r = await c.post("/api/v1/playbooks", headers=h, json={
+                    "name": "PowerShell Encoded",
+                    "description": "encodedcommand içeren süreçler",
+                    "mitre_techniques": ["T1059.001"],
+                    "spl": "index=main EventCode=4688 earliest=-1h | stats count by user",
+                    "default_severity": "yüksek",
+                })
+                assert r.status_code == 201
+                assert r.json()["source"] == "custom"
+                assert r.json()["id"].startswith("custom:")
+
+                r = await c.get("/api/v1/playbooks", headers=h)
+                ids = [p["id"] for p in r.json()["playbooks"]]
+                # 7 yerleşik + 1 özel
+                assert len(ids) == 8
+                assert any(i.startswith("custom:") for i in ids)
+        finally:
+            app.dependency_overrides.clear()
+
+    async def test_yikici_spl_reddedilir_ve_kaydedilmez(self):
+        """GÜVENLİK: | delete içeren kural guard'a takılmalı, DB'ye yazılmamalı."""
+        app.dependency_overrides[get_siem] = lambda: FakeSIEM({})
+        try:
+            async with await self._client() as c:
+                h = await self._auth(c, "cp_evil")
+                r = await c.post("/api/v1/playbooks", headers=h, json={
+                    "name": "kötü",
+                    "spl": "index=main earliest=-1h | delete",
+                })
+                assert r.status_code == 400
+                assert "güvenlik" in r.json()["detail"].lower() or \
+                       "delete" in r.json()["detail"].lower()
+                # Listede görünmemeli
+                r = await c.get("/api/v1/playbooks", headers=h)
+                assert len(r.json()["playbooks"]) == 7      # sadece yerleşikler
+        finally:
+            app.dependency_overrides.clear()
+
+    async def test_earliest_olmayan_spl_reddedilir(self):
+        app.dependency_overrides[get_siem] = lambda: FakeSIEM({})
+        try:
+            async with await self._client() as c:
+                h = await self._auth(c, "cp_noearliest")
+                r = await c.post("/api/v1/playbooks", headers=h, json={
+                    "name": "zamansiz",
+                    "spl": "index=main EventCode=4625 | stats count",
+                })
+                assert r.status_code == 400
+        finally:
+            app.dependency_overrides.clear()
+
+    async def test_kullanici_baskasinin_kuralini_goremez(self):
+        """İZOLASYON: user1'in kuralı user2'nin listesinde OLMAMALI."""
+        app.dependency_overrides[get_siem] = lambda: FakeSIEM({})
+        try:
+            async with await self._client() as c:
+                h1 = await self._auth(c, "cp_owner")
+                await c.post("/api/v1/playbooks", headers=h1, json={
+                    "name": "sadece benim",
+                    "spl": "index=main EventCode=4672 earliest=-24h | stats count by user",
+                })
+                h2 = await self._auth(c, "cp_other")
+                r = await c.get("/api/v1/playbooks", headers=h2)
+                assert len(r.json()["playbooks"]) == 7      # user2 sadece yerleşikleri görür
+                assert not any(p["source"] == "custom" for p in r.json()["playbooks"])
+        finally:
+            app.dependency_overrides.clear()
+
+    async def test_kullanici_baskasinin_kuralini_silemez(self):
+        """İZOLASYON: user2, user1'in kuralını silemez → 404."""
+        app.dependency_overrides[get_siem] = lambda: FakeSIEM({})
+        try:
+            async with await self._client() as c:
+                h1 = await self._auth(c, "cp_del_owner")
+                r = await c.post("/api/v1/playbooks", headers=h1, json={
+                    "name": "silinecek",
+                    "spl": "index=main EventCode=4625 earliest=-1h | stats count",
+                })
+                pid = r.json()["id"]
+                h2 = await self._auth(c, "cp_del_other")
+                r = await c.delete(f"/api/v1/playbooks/{pid}", headers=h2)
+                assert r.status_code == 404
+                # Sahibi silebilir
+                r = await c.delete(f"/api/v1/playbooks/{pid}", headers=h1)
+                assert r.status_code == 204
+        finally:
+            app.dependency_overrides.clear()

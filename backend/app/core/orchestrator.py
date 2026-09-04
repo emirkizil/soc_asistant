@@ -46,22 +46,64 @@ _HOSTNAME_LIKE_RE = re.compile(
 )
 
 
+_CODE_FENCE_RE = re.compile(r"```[a-zA-Z]*\s*```|```.*?```", re.DOTALL)
+
+
+def _is_trivial_answer(text: str | None) -> bool:
+    """Cevap boş ya da anlamsız mı? (qwen2.5-coder gibi kod modelleri tool
+    sonucundan sonra bazen boş ```json``` bloğu basıp bırakıyor — kullanıcıya
+    hiçbir şey söylemeyen bu çıktıyı yakalayıp düz-metin sentez retry tetikler.)
+
+    Kriter uzunluk DEĞİL: kod bloğu çıkarıldıktan sonra hiç harf/rakam
+    kalmıyorsa trivial. Böylece "Bitti." gibi kısa ama geçerli cevaplar
+    tetiklemez; "```json```" gibi salt-kod/boş çıktılar yakalanır.
+    """
+    if not text:
+        return True
+    stripped = _CODE_FENCE_RE.sub("", text)
+    return re.search(r"[^\W\d_]|\d", stripped) is None
+
+
+# Boş final cevabında düz-metin sentez için modele verilen açık talimat.
+_SYNTH_INSTRUCTION = (
+    "Yukarıdaki tool sonuçlarını kullanarak kullanıcının sorusuna TÜRKÇE, "
+    "DÜZ METİN bir cevap yaz. Kod bloğu, JSON ya da SPL YAZMA. Şunları açıkla: "
+    "ne bulundu (hangi değer kaç kez), öne çıkan nokta, kısa bir güvenlik "
+    "yorumu ve öneri. Sonuç 0 satırsa bunu açıkça söyle. Boş cevap verme, "
+    "yeni tool çağrısı yapma."
+)
+
+
 def _detect_field_name_mistakes(spl: str) -> str | None:
     """Windows Security log'unda yaygın alan-adı hataları yakala.
     Model 0 sonuç aldığında bu ipucu tool_result'a eklenir; bir sonraki turda
     model doğru alan adını seçer.
     """
-    # Hem `alan=X` filtresi hem de `stats ... by alan` yakalanmalı
+    # Hem `alan=X` filtresi hem de `stats ... by alan` yakalanmalı.
+    # coalesce(...) içinde geçen alanları ipucu olarak sayma (kasıtlı fallback).
+    has_coalesce = "coalesce" in spl.lower()
     hints = []
-    if re.search(r"\bsrc_ip\b", spl):
-        hints.append("`src_ip` yerine `IpAddress` dene (Windows Security log'unda kaynak IP alanı `IpAddress`)")
-    if re.search(r"\buser\b", spl) and not re.search(r"\buser_agent\b", spl):
-        hints.append("`user` yerine `TargetUserName` ya da `Account_Name` dene (Windows Security log'unda kullanıcı alanı)")
+    if re.search(r"\bsrc_ip\b", spl) and not has_coalesce:
+        hints.append("`src_ip` yerine `IpAddress` dene (XmlWinEventLog'da kaynak IP alanı `IpAddress`)")
+    if re.search(r"\buser\b", spl) and not re.search(r"\buser_agent\b", spl) and not has_coalesce:
+        hints.append("`user` yerine `TargetUserName` dene (XmlWinEventLog'da kullanıcı alanı)")
+    if re.search(r"\bAccount_Name\b", spl) and not has_coalesce:
+        hints.append("`Account_Name` (eski düz-metin WinEventLog) yerine `TargetUserName` dene "
+                     "(XmlWinEventLog formatında karşılığı budur)")
+    if re.search(r"\bComputerName\b", spl) and not has_coalesce:
+        hints.append("`ComputerName` (eski düz-metin WinEventLog) yerine `Computer` dene "
+                     "(XmlWinEventLog formatında karşılığı budur)")
     if re.search(r"\bprocess_name\b", spl):
         hints.append("`process_name` yerine `NewProcessName` dene (4688 event'inde)")
+    # `latest=@d` (bugünün BAŞLANGICI) göreli bir earliest ile birlikteyse
+    # bugünkü olayları HARİÇ tutar — "son 24 saat" sorgularında en sık 0-sonuç
+    # sebebi. latest'i tamamen kaldır (ya da latest=now yap).
+    if re.search(r"latest\s*=\s*@(d|w|mon|y)\b", spl) and re.search(r"earliest\s*=\s*-\d", spl):
+        hints.append("`latest=@d` BUGÜNÜ hariç tutar (günün başlangıcına kadar bakar). "
+                     "'Son N saat/gün' için `latest`'i KALDIR — sadece `earliest=-24h` kullan.")
     if not hints:
         return None
-    return "Yaygın alan-adı hatası kontrolü: " + " · ".join(hints)
+    return "0 sonuç — olası sebep: " + " · ".join(hints)
 
 
 # Kullanıcı "X indexi/indexinde/index'inde" derse X **INDEX'tir**.
@@ -93,6 +135,50 @@ def _user_index_intent_hint(question: str, spl: str) -> str | None:
                 f"('{name} indexinde' ifadesi). `host=*{name}*` YAZMA — "
                 f"`index={name}` biçiminde tekrar dene.")
     return None
+
+
+_SPINE_KEY_RE = re.compile(
+    r"\b(?:index|sourcetype|source|eventcode|earliest|latest)=\S+", re.IGNORECASE)
+
+
+def _build_control_query(spl: str) -> str | None:
+    """0-sonuç doğrulaması için üst-küme sayım sorgusu üretir.
+
+    Sessiz yanlış-negatif savunması (RCA: 'Silent False Negative'). Boş dönen
+    sorgunun pipeline'ını ve dar filtrelerini atıp yalnızca index/sourcetype/
+    EventCode/zaman OMURGASINI bırakır. Bu üst küme > 0 dönerse, asıl sorgunun
+    boşluğu ŞÜPHELİdir (yanlış alan adı ya da aşırı dar filtre) — 'kayıt yok'
+    değildir. `| stats count as n` ile sayılır.
+
+    Parantezli boolean gruplar (`(index=a OR index=b)`, `(EventCode=4720 OR ...)`)
+    aynen korunur; parantez DIŞINDAKİ omurga-dışı `alan=değer` filtreleri (yanlış
+    alan adı adayı) atılır. None dönerse güvenli kontrol kurulamadı — atlanır.
+    """
+    base = spl.split("|", 1)[0]
+    parts: list[str] = re.findall(r"\([^)]*\)", base)        # boolean gruplar aynen
+    base_noparen = re.sub(r"\([^)]*\)", " ", base)           # parantezleri çıkar
+    parts += _SPINE_KEY_RE.findall(base_noparen)             # kalan omurga terimleri
+
+    if not any("index=" in p.lower() for p in parts):
+        return None
+    if not any(re.match(r"earliest=", p, re.IGNORECASE) for p in parts):
+        parts.append("earliest=0")                           # guard zaman aralığı zorunlu
+    return "search " + " ".join(parts) + " | stats count as n"
+
+
+async def _run_control_count(siem: SIEMAdapter, control_spl: str) -> int | None:
+    """Kontrol sorgusunu çalıştırıp `n` (toplam olay sayısı) döndürür.
+    Hata olursa None (doğrulama atlanır — asıl akışı bloklamaz)."""
+    try:
+        final = None
+        async for item in siem.run_query(control_spl, timeout=settings.query_timeout_seconds):
+            if isinstance(item, QueryResult):
+                final = item
+        if final and final.rows:
+            return int(str(final.rows[0].get("n", "0")).strip() or "0")
+        return 0
+    except Exception:
+        return None
 
 
 def _hostname_as_index_hint(spl: str) -> str | None:
@@ -187,6 +273,18 @@ async def run_agent(
                                         tools=None, tier="smart")
                 if smart.text:
                     answer = smart.text
+            # Boş/anlamsız final + tool sonucu varsa: düz-metin sentez retry.
+            # (qwen-coder tool sonrası boş ```json``` basabiliyor — kullanıcı
+            # boş ekran görmesin.) Tek retry; tools=None → yeni sorgu üretemez.
+            if _is_trivial_answer(answer) and _has_tool_results(messages):
+                await audit(user_id, conversation_id, "empty_answer_resynthesis", {})
+                retry = await llm.chat(
+                    system=system,
+                    messages=messages + [{"role": "user", "content": _SYNTH_INSTRUCTION}],
+                    tools=None, tier="smart",
+                )
+                if not _is_trivial_answer(retry.text):
+                    answer = retry.text
             if masker:
                 answer = masker.unmask_text(answer)
             await audit(user_id, conversation_id, "final_answer", {"length": len(answer)})
@@ -384,19 +482,54 @@ async def _handle_query(
         await audit(user_id, conversation_id, "query_executed",
                     {"query": query, "rows": final.total_count})
 
-    # 5) Boş sonuç politikası (Bölüm 8.1): 1 otomatik düzeltme → sonra kullanıcıya sor
+    # 5) Boş sonuç politikası (Bölüm 8.1) + SESSİZ YANLIŞ-NEGATİF savunması.
+    # 0 satır iki farklı şey olabilir: (a) ortamda gerçekten yok, (b) sorgu
+    # bozuk (yanlış alan/filtre). Bunları ayırt etmeden 'tehdit yok' demek bir
+    # güvenlik ürününde en tehlikeli çıktıdır. Kontrol sorgusuyla ayırt ediyoruz.
     if final.total_count == 0:
         empty_tracker["count"] += 1
-        # Yaygın alan-adı hatalarını yakala — model muhtemelen yanlış alan kullandı
         field_hint = _detect_field_name_mistakes(query)
+
+        # Üst-küme kontrolü: aynı index+EventCode omurgasında veri var mı?
+        control = _build_control_query(query)
+        base_count: int | None = None
+        if control is not None and siem.regex_guard(control).allowed:
+            base_count = await _run_control_count(siem, control)
+            await audit(user_id, conversation_id, "empty_result_control",
+                        {"query": query, "control": control, "base_count": base_count})
+
+        if base_count and base_count > 0:
+            # ŞÜPHELİ boş — üst kümede olay VAR ama bu sorgu 0 döndü. FAIL-CLOSED:
+            # 'tehdit yok' YASAK; model doğru alan/filtreyle tekrar denemeli.
+            msg = (
+                f"⚠️ SORGU DOĞRULANAMADI — 'tehdit yok' SONUCUNA VARMA. "
+                f"Bu sorgu 0 satır döndürdü, AMA aynı index+EventCode omurgasında "
+                f"{base_count} olay VAR (kontrol: `{control}`). Yani ortamda kayıt "
+                "YOK değil — senin sorgun bu olaylarla EŞLEŞMEDİ. En olası sebep: "
+                "yanlış ALAN ADI (eski WinEventLog vs XmlWinEventLog) ya da aşırı dar "
+                "bir filtre/eşik. Doğru alanlarla tekrar dene. Bilinçli olarak dar "
+                "filtrelediysen (belirli bir IP/kullanıcı) bunu kullanıcıya AÇIKÇA "
+                "söyle; sessizce 'temiz' rapor verme."
+            )
+            if field_hint:
+                msg += f"\n\nİPUCU: {field_hint}"
+            else:
+                msg += ("\n\nİPUCU: XmlWinEventLog alan adları — kullanıcı=`TargetUserName`, "
+                        "kaynak IP=`IpAddress`, bilgisayar=`Computer`. `stats ... by` "
+                        "alanlarını ve `where` eşiklerini gözden geçir.")
+            yield msg
+            return
+
+        # GERÇEK boş (üst küme de 0, ya da kontrol kurulamadı): güvenle 'yok' denebilir.
         if empty_tracker["count"] >= 2:
-            msg = ("Sorgu yine 0 satır döndürdü (ardışık ikinci boş sonuç). "
-                   "Yeni sorgu DENEME. Kullanıcıya durumu açıkla ve seçenek sun: "
-                   "zaman aralığını mı genişletsin, farklı bir index'e mi bakılsın?")
+            msg = ("Sorgu yine 0 satır döndürdü (ardışık ikinci boş sonuç) ve kontrol "
+                   "sorgusu da üst-kümede olay bulamadı — bu GERÇEK bir 'kayıt yok'. "
+                   "Yeni sorgu deneme; kullanıcıya durumu net açıkla.")
         else:
-            msg = ("Sorgu 0 satır döndürdü. Not: 'bulgu yok' da bir bulgudur. "
-                   "Bir kez otomatik düzeltme yapabilirsin (zaman aralığını genişlet "
-                   "veya alternatif index/sourcetype dene); o da boş dönerse kullanıcıya sor.")
+            msg = ("Sorgu 0 satır döndürdü. Kontrol sorgusu üst-kümede de olay bulamadı, "
+                   "yani bu muhtemelen gerçek bir 'kayıt yok'. Yine de bir kez "
+                   "doğrulayabilirsin (zaman aralığını genişlet / alternatif index); "
+                   "o da boşsa kullanıcıya 'bu aralıkta kayıt yok' de.")
         if field_hint:
             msg += f"\n\nİPUCU: {field_hint}"
         yield msg

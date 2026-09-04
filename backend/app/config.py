@@ -18,10 +18,11 @@ class Settings(BaseSettings):
     # --- LLM ---
     llm_provider: Literal["anthropic", "ollama"] = "anthropic"
     anthropic_api_key: str = ""
-    anthropic_model: str = "claude-sonnet-4-6"        # default (smart)
+    anthropic_model: str = "claude-opus-5"            # default (smart)
     # Model routing (Bölüm 8.3) — fast: mekanik işler (SPL üretimi/düzeltme),
     # smart: nihai sentez + MITRE eşleme. Boşsa smart hepsinde kullanılır.
-    anthropic_model_fast: str = ""                    # ör. claude-haiku-4-5
+    # Öneri: fast=claude-sonnet-5 (ucuz işçi), smart=claude-opus-5 (nihai analiz).
+    anthropic_model_fast: str = ""                    # ör. claude-sonnet-5
     anthropic_model_smart: str = ""                   # boşsa anthropic_model
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.1"                    # default (smart)
@@ -71,6 +72,13 @@ class Settings(BaseSettings):
     # satır döndürdü çünkü Windows logları başka index'teydi).
     # Virgülle birden fazla verilebilir: "winlog,main" → (index=winlog OR index=main)
     hunt_index: str = "main"
+
+    # Playbook'ların zaman penceresi override'ı. Boş → her playbook kendi
+    # `earliest`'ini kullanır (-1h, -24h...). Set edilirse HEPSİ bununla ezilir.
+    # Statik/lab verisi için gerekli: veri tek bir zamanda toplu yüklendiyse
+    # ve/veya container (UTC) ile SIEM (yerel saat) arasında fark varsa dar
+    # pencereler (-1h) veriyi ıskalar. Lab için öneri: "-30d" veya "0" (tüm zaman).
+    hunt_lookback: str = ""
 
     # --- Sınırlar — dinamik iterasyon bütçesi (Bölüm 8) ---
     max_iterations_quick: int = 2            # basit/tekil sorular

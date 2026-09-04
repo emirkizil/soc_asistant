@@ -10,6 +10,7 @@ listeye tek entry — sistem otomatik toplar.
 Not: playbook SPL'leri de SPL Guard'dan (regex + AST + fail-closed) geçer;
 biz yazmış olsak bile defense-in-depth ilkesi ihlal edilmez.
 """
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -51,13 +52,25 @@ class HuntingPlaybook:
 
     @property
     def spl(self) -> str:
-        """Çalıştırılacak SPL — index config'ten çözülmüş hâli.
+        """Çalıştırılacak SPL — index ve zaman penceresi config'ten çözülmüş hâli.
 
-        Property olarak durur ki `.env`'de `HUNT_INDEX` değiştiğinde yeniden
-        başlatma dışında bir işlem gerekmesin ve tüm çağrı yerleri (`scanner`,
-        `report`, testler) `p.spl` yazmaya devam edebilsin.
+        Property olarak durur ki `.env`'de `HUNT_INDEX` / `HUNT_LOOKBACK`
+        değiştiğinde yeniden başlatma dışında bir işlem gerekmesin ve tüm çağrı
+        yerleri (`scanner`, `report`, testler) `p.spl` yazmaya devam edebilsin.
         """
-        return self.spl_template.format(index=render_index_clause())
+        spl = self.spl_template
+        # `{index}` yer tutucusu varsa çöz. Kullanıcı SPL'i braces içermeyebilir
+        # ya da stray `{` içerebilir — .format'ı yalnızca gerektiğinde ve güvenle
+        # uygula (özel playbook'lar ham SPL yazabilir).
+        if "{index}" in spl:
+            try:
+                spl = spl.format(index=render_index_clause())
+            except (KeyError, IndexError, ValueError):
+                spl = spl.replace("{index}", render_index_clause())
+        if settings.hunt_lookback:
+            # HEPSİNİN earliest'ini config değeriyle ez (lab/statik veri için)
+            spl = re.sub(r"earliest=\S+", f"earliest={settings.hunt_lookback}", spl)
+        return spl
 
 
 # Playbook kataloğu — her satır bir hunting senaryosu.
@@ -65,13 +78,20 @@ class HuntingPlaybook:
 PLAYBOOKS: list[HuntingPlaybook] = [
     HuntingPlaybook(
         id="brute_force_4625",
-        name="Başarısız Giriş Spike (Brute Force)",
-        description="Son 1 saatte 4625 event'i yoğun olan (src_ip, hesap) çiftleri",
+        name="Başarısız Giriş Spike (Brute Force / Password Spray)",
+        description="Son 1 saatte bir kaynaktan yoğun 4625 — tek hesaba çok "
+                    "deneme (brute force) VEYA çok hesaba az deneme (spray)",
         mitre_techniques=["T1110"],
+        # coalesce: XmlWinEventLog ham alanları (IpAddress/TargetUserName) ile
+        # CIM (src_ip/user) arasında taşınabilirlik. dc(user) spray göstergesi:
+        # aynı kaynaktan çok sayıda FARKLI hesaba deneme = password spray.
         spl_template=(
             "{index} EventCode=4625 earliest=-1h "
-            "| stats count by src_ip, Account_Name "
-            "| where count >= 5 | sort - count | head 20"
+            "| eval user=coalesce(TargetUserName, Account_Name, user), "
+            "src=coalesce(IpAddress, src_ip, src, ComputerName) "
+            "| stats count as denemeler dc(user) as farkli_hesap "
+            "values(user) as hesaplar by src "
+            "| where denemeler >= 5 | sort - denemeler | head 20"
         ),
         finding_threshold=1,
         default_severity="orta",
@@ -86,7 +106,8 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         mitre_techniques=["T1558.003"],
         spl_template=(
             "{index} EventCode=4769 TicketEncryptionType=0x17 earliest=-24h "
-            "| stats count by ServiceName, Account_Name "
+            "| eval user=coalesce(TargetUserName, Account_Name, user) "
+            "| stats count by ServiceName, user "
             "| where ServiceName!=\"krbtgt\" | sort - count"
         ),
         finding_threshold=1,
@@ -102,7 +123,8 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         mitre_techniques=["T1558.004"],
         spl_template=(
             "{index} EventCode=4768 TicketEncryptionType=0x17 earliest=-24h "
-            "| stats count by Account_Name | sort - count"
+            "| eval user=coalesce(TargetUserName, Account_Name, user) "
+            "| stats count by user | sort - count"
         ),
         finding_threshold=1,
         default_severity="yüksek",
@@ -130,8 +152,10 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         mitre_techniques=["T1021"],
         spl_template=(
             "{index} EventCode=4624 LogonType=3 earliest=-2h "
-            "| stats dc(ComputerName) as hosts values(ComputerName) as host_list "
-            "by Account_Name | where hosts >= 3 | sort - hosts"
+            "| eval user=coalesce(TargetUserName, Account_Name, user), "
+            "host=coalesce(ComputerName, Computer, host) "
+            "| stats dc(host) as hosts values(host) as host_list "
+            "by user | where hosts >= 3 | sort - hosts"
         ),
         finding_threshold=1,
         default_severity="yüksek",
@@ -160,7 +184,8 @@ PLAYBOOKS: list[HuntingPlaybook] = [
         mitre_techniques=["T1078"],
         spl_template=(
             "{index} EventCode=4672 earliest=-24h "
-            "| stats count by Account_Name "
+            "| eval user=coalesce(SubjectUserName, Account_Name, TargetUserName) "
+            "| stats count by user "
             "| sort - count | head 20"
         ),
         finding_threshold=1,
@@ -173,3 +198,42 @@ PLAYBOOKS: list[HuntingPlaybook] = [
 
 def by_id(playbook_id: str) -> HuntingPlaybook | None:
     return next((p for p in PLAYBOOKS if p.id == playbook_id), None)
+
+
+# --- Kullanıcının özel playbook'ları (DB) -----------------------------------
+_ALLOWED_SEVERITIES = {"düşük", "orta", "yüksek", "kritik"}
+
+
+def from_custom_row(row) -> HuntingPlaybook:
+    """`CustomPlaybook` ORM satırını çalıştırılabilir `HuntingPlaybook`'a çevirir.
+
+    id'ye `custom:` öneki eklenir ki yerleşik playbook id'leriyle çakışmasın ve
+    frontend/rapor tarafında kullanıcı kuralı olduğu ayırt edilebilsin.
+    """
+    sev = row.default_severity if row.default_severity in _ALLOWED_SEVERITIES else "orta"
+    return HuntingPlaybook(
+        id=f"custom:{row.id}",
+        name=row.name,
+        description=row.description or "",
+        mitre_techniques=list(row.mitre_techniques or []),
+        spl_template=row.spl_template,
+        finding_threshold=max(1, int(row.finding_threshold or 1)),
+        default_severity=sev,
+    )
+
+
+async def load_user_playbooks(user_id: str) -> list[HuntingPlaybook]:
+    """Kullanıcının etkin özel playbook'larını DB'den yükler (yalnızca kendisininki)."""
+    from sqlalchemy import select
+
+    from app.storage.db import async_session_maker
+    from app.storage.models import CustomPlaybook
+
+    async with async_session_maker() as db:
+        rows = (await db.execute(
+            select(CustomPlaybook)
+            .where(CustomPlaybook.user_id == user_id,
+                   CustomPlaybook.enabled == True)  # noqa: E712
+            .order_by(CustomPlaybook.created_at)
+        )).scalars().all()
+    return [from_custom_row(r) for r in rows]

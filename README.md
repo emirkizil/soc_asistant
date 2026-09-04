@@ -130,6 +130,7 @@ uçtan uca sorgu yaşam döngüsü + rehber uyum tablosu).
 | Sorgu spam'i | Konuşma-scope'lu SPL sonuç cache (TTL 5dk) |
 | Sahte "hepsi temiz" hunt raporu | Tüm playbook'lar fail ise LLM'e çağrı yapılmaz, kullanıcıya net hata gösterilir |
 | Sahte alarm — 0 bulguda "ŞİDDET: YÜKSEK" | Hiç bulgu yoksa LLM'e çağrı yapılmaz, brifing deterministik üretilir; temiz playbook'un varsayılan şiddeti LLM'e hiç gönderilmez |
+| Sessiz yanlış-negatif — bozuk sorgu "tehdit yok"a dönsün | 0 satırda üst-küme kontrol sorgusu çalışır; omurgada (index+EventCode) olay VARSA sonuç "ŞÜPHELİ BOŞ" işaretlenir, model "tehdit yok" DİYEMEZ, doğru alanla tekrar dener (fail-closed sonuç yorumlama) |
 
 ## Faz durumu
 
@@ -146,7 +147,7 @@ uçtan uca sorgu yaşam döngüsü + rehber uyum tablosu).
 ```bash
 cd backend
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
-.venv/Scripts/python -m pytest -v          # 271/271
+.venv/Scripts/python -m pytest -v          # 289/289
 ```
 
 ## Katkı

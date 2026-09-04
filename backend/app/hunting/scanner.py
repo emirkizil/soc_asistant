@@ -293,8 +293,11 @@ async def run_hunt(
     """SSE event üreten hunt koşucusu. `playbook_ids` verilirse sadece o
     kümeyi koşar."""
     guard = SPLGuard(siem)
-    selected = PLAYBOOKS if not playbook_ids else \
-               [p for p in PLAYBOOKS if p.id in playbook_ids]
+    # Yerleşik + kullanıcının kendi özel playbook'ları (DB, user-scoped).
+    from app.hunting.playbooks import load_user_playbooks
+    catalog = list(PLAYBOOKS) + await load_user_playbooks(user_id)
+    selected = catalog if not playbook_ids else \
+               [p for p in catalog if p.id in playbook_ids]
 
     await audit(user_id, conversation_id, "hunt_start",
                 {"playbooks": [p.id for p in selected]})

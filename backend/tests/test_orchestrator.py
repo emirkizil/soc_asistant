@@ -9,7 +9,12 @@ import pytest
 from app.config import settings
 from app.core.approval import resolve_approval
 from app.core.conversation import PRUNED_PREFIX, prune_old_tool_results
-from app.core.orchestrator import Event, resolve_iteration_budget, run_agent
+from app.core.orchestrator import (
+    Event,
+    _build_control_query,
+    resolve_iteration_budget,
+    run_agent,
+)
 from app.llm.base import LLMProvider, LLMResponse, ToolCall
 from app.security.masking import Masker
 from app.security.spl_guard import ParsedQuery
@@ -53,11 +58,15 @@ class FakeSIEM:
     name = "fake"
     query_language = "SPL"
 
-    def __init__(self, rows: list[dict] | None = None, fields: list[str] | None = None):
+    def __init__(self, rows: list[dict] | None = None, fields: list[str] | None = None,
+                 control_count: int = 0):
         self.rows = rows if rows is not None else [{"src_ip": "10.0.0.5", "count": "7"}]
         self.fields = fields or ["src_ip", "count"]
         self.executed: list[str] = []
         self.result_queue: list[list[dict]] | None = None   # sorgu başına satır listesi
+        # Kontrol sorgusunun (üst-küme sayımı) döneceği olay sayısı.
+        # 0 = gerçek boş (üst kümede de yok); >0 = şüpheli boş (yanlış-negatif).
+        self.control_count = control_count
 
     def regex_guard(self, q):
         from app.security.spl_guard import check_query
@@ -71,6 +80,12 @@ class FakeSIEM:
 
     async def run_query(self, query: str, timeout: int = 120):
         self.executed.append(query)
+        # 0-sonuç doğrulaması için üretilen kontrol sorgusu: `| stats count as n`
+        if "stats count as n" in query:
+            yield QueryProgress(state="RUNNING", scanned=1, message="kontrol")
+            yield QueryResult(rows=[{"n": str(self.control_count)}],
+                              total_count=1, fields=["n"])
+            return
         rows = self.result_queue.pop(0) if self.result_queue else self.rows
         yield QueryProgress(state="RUNNING", scanned=100, message="100 event tarandı")
         yield QueryResult(rows=rows, total_count=len(rows), fields=self.fields)
@@ -205,6 +220,26 @@ class TestAgenticLoop:
         assert answer_of(events) == "Analiz tamam: brute force yok."
         assert siem.executed == [SORGU]
 
+    async def test_bos_json_cevabi_sentez_retry_ile_duzelir(self, no_approval):
+        """qwen-coder tool sonrası boş ```json``` basınca: tool sonucu varsa
+        düz-metin sentez retry devreye girer, kullanıcı boş ekran görmez."""
+        llm = FakeLLM([
+            tool_use(SORGU),                       # 1) sorgu çalışır
+            final("```json\n\n```"),               # 2) boş json — anlamsız final
+            final("IpAddress '-' 50 denemeyle en çok başarısız giriş yaptı."),  # 3) retry
+        ])
+        events = await collect(run_agent("soru", [], llm, FakeSIEM(), **RUN_KW))
+        ans = answer_of(events)
+        assert "```json" not in ans
+        assert "50 deneme" in ans
+        assert len(llm.script) == 0                # retry gerçekten çağrıldı
+
+    async def test_gecerli_cevap_retry_tetiklemez(self, no_approval):
+        """Dolu bir final varsa fazladan sentez çağrısı YAPILMAZ."""
+        llm = FakeLLM([tool_use(SORGU), final("Dolu ve anlamlı bir analiz cevabı burada.")])
+        await collect(run_agent("soru", [], llm, FakeSIEM(), **RUN_KW))
+        assert len(llm.calls) == 2                 # tool turu + final; retry yok
+
     async def test_tool_result_api_kurallarina_uygun(self, no_approval):
         llm = FakeLLM([tool_use(SORGU), final()])
         await collect(run_agent("soru", [], llm, FakeSIEM(), **RUN_KW))
@@ -296,7 +331,8 @@ class TestAgenticLoop:
         assert answer_of(events) == "Şüpheli kaynak: 10.0.0.5"
 
     async def test_bos_sonuc_politikasi_kademeli(self, no_approval):
-        siem = FakeSIEM()
+        # control_count=0 → gerçek boş (üst kümede de olay yok)
+        siem = FakeSIEM(control_count=0)
         siem.result_queue = [[], []]                               # iki ardışık boş sonuç
         llm = FakeLLM([
             tool_use(SORGU, call_id="t1"),
@@ -307,9 +343,42 @@ class TestAgenticLoop:
 
         ilk = llm.calls[1][-1]["content"][0]["content"]
         ikinci = llm.calls[2][-1]["content"][0]["content"]
-        assert "otomatik düzeltme yapabilirsin" in ilk             # 1. boş: düzeltmeye izin
+        assert "gerçek bir 'kayıt yok'" in ilk                     # 1. boş: gerçek yok
         assert "ardışık ikinci" in ikinci                          # 2. boş: kullanıcıya dön
-        assert "Yeni sorgu DENEME" in ikinci
+        assert "GERÇEK bir 'kayıt yok'" in ikinci
+
+    async def test_supheli_bos_tehdit_yok_demeyi_engeller(self, no_approval):
+        """SESSİZ YANLIŞ-NEGATİF savunması: sorgu 0 döndü ama üst-kümede olay VAR
+        → 'tehdit yok' YASAK, model doğru alanla tekrar denemeye zorlanır."""
+        # control_count=51 → şüpheli boş (yanlış alan/filtre)
+        siem = FakeSIEM(control_count=51)
+        siem.result_queue = [[]]                                   # asıl sorgu boş
+        llm = FakeLLM([
+            tool_use("index=main EventCode=4625 Account_Name=* earliest=-24h "
+                     "| stats count by Account_Name", call_id="t1"),
+            final("Doğru alan: TargetUserName ile 50 hesaba spray tespit edildi."),
+        ])
+        await collect(run_agent("soru", [], llm, siem, **RUN_KW))
+
+        hint = llm.calls[1][-1]["content"][0]["content"]
+        assert "DOĞRULANAMADI" in hint
+        assert "51 olay VAR" in hint
+        assert "'tehdit yok'" in hint.lower() or "tehdit yok" in hint.lower()
+        # Account_Name yanlış alan ipucu da eklenmiş
+        assert "TargetUserName" in hint
+
+    async def test_gercek_bos_kontrol_sorgusu_calisir(self, no_approval):
+        """Gerçek boşta kontrol sorgusu koşulur ve 'gerçek kayıt yok' denir."""
+        siem = FakeSIEM(control_count=0)
+        siem.result_queue = [[]]
+        llm = FakeLLM([tool_use(SORGU, call_id="t1"),
+                       final("Bu aralıkta kayıt yok.")])
+        await collect(run_agent("soru", [], llm, siem, **RUN_KW))
+        # Kontrol sorgusu gerçekten çalıştırıldı
+        assert any("stats count as n" in q for q in siem.executed)
+        hint = llm.calls[1][-1]["content"][0]["content"]
+        assert "kayıt yok" in hint.lower()
+        assert "DOĞRULANAMADI" not in hint
 
     async def test_eski_tool_resultlar_sonraki_cagrida_budanmis(self, no_approval, monkeypatch):
         monkeypatch.setattr(settings, "context_prune_after", 1)    # son 1 adım tam kalsın
@@ -359,3 +428,48 @@ class TestApproval:
         tr = llm.calls[1][-1]["content"][0]
         assert "reddetti" in tr["content"]
         assert answer_of(events) == "Peki, başka yaklaşım önereyim."
+
+
+# ===========================================================================
+# Kontrol sorgusu üreteci — sessiz yanlış-negatif savunması
+# ===========================================================================
+
+class TestControlQuery:
+    def test_pipeline_ve_dar_filtreler_atilir(self):
+        out = _build_control_query(
+            "index=main EventCode=4625 Account_Name=admin earliest=-24h "
+            "| stats count by Account_Name | where count>=5"
+        )
+        assert out == "search index=main EventCode=4625 earliest=-24h | stats count as n"
+
+    def test_coklu_index_parantezi_korunur(self):
+        out = _build_control_query(
+            "search (index=winlog OR index=main) EventCode=4625 earliest=-1h "
+            "| stats dc(ComputerName) by user"
+        )
+        assert "(index=winlog OR index=main)" in out
+        assert out.endswith("| stats count as n")
+
+    def test_eventcode_or_grubu_korunur(self):
+        out = _build_control_query(
+            "index=main (EventCode=4720 OR EventCode=4728) earliest=-24h "
+            "| stats count by TargetUserName"
+        )
+        assert "(EventCode=4720 OR EventCode=4728)" in out
+
+    def test_earliest_yoksa_eklenir(self):
+        out = _build_control_query("index=main EventCode=4672 | stats count by user")
+        assert "earliest=0" in out
+
+    def test_index_yoksa_none(self):
+        assert _build_control_query("| makeresults count=5") is None
+        assert _build_control_query("| tstats count from datamodel=X") is None
+
+    def test_uretilen_kontrol_guarddan_gecer(self):
+        from app.security.spl_guard import check_query
+        for spl in [
+            "index=main EventCode=4625 Account_Name=x earliest=-24h | stats count by Account_Name",
+            "search (index=a OR index=b) EventCode=4624 earliest=-2h | stats count by ComputerName",
+        ]:
+            out = _build_control_query(spl)
+            assert out and check_query(out).allowed

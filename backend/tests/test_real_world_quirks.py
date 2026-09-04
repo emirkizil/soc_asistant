@@ -109,3 +109,23 @@ class TestFieldNameMistakes:
         )
         # user_agent farklı bir kelime, tetiklemesin
         assert hint is None
+
+    def test_latest_at_d_bugunu_haric_tutar_yakalanir(self):
+        """Gerçek dünya bug'ı: earliest=-24h latest=@d → bugünkü olaylar hariç,
+        0 sonuç. latest=@d göreli earliest ile birlikte yakalanmalı."""
+        hint = _detect_field_name_mistakes(
+            "index=main EventCode=4625 earliest=-24h latest=@d | stats count by IpAddress"
+        )
+        assert hint is not None
+        assert "latest=@d" in hint
+
+    def test_latest_yoksa_tetiklenmez(self):
+        assert _detect_field_name_mistakes(
+            "index=main EventCode=4625 earliest=-24h | stats count by IpAddress"
+        ) is None
+
+    def test_bugun_sorgusu_mesru_sayilir(self):
+        # "bugün" için earliest=@d latest=@d meşru — göreli earliest DEĞİL
+        assert _detect_field_name_mistakes(
+            "index=main EventCode=4625 earliest=@d latest=@d | stats count"
+        ) is None

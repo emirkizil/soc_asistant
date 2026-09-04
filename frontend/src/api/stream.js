@@ -184,6 +184,42 @@ export async function getHealth() {
   return r.json();
 }
 
+// --- Playbook (hunting kuralları) -----------------------------------------
+export async function listPlaybooks() {
+  const r = await fetch("/api/v1/playbooks", { headers: authHeaders() });
+  if (r.status === 401) { clearToken(); throw new Error("Oturum süresi doldu."); }
+  if (!r.ok) throw new Error(`Playbook listesi alınamadı (HTTP ${r.status})`);
+  return r.json();
+}
+
+export async function createPlaybook(payload) {
+  const r = await fetch("/api/v1/playbooks", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(payload),
+  });
+  if (!r.ok) {
+    const body = await r.json().catch(() => ({}));
+    const msg = Array.isArray(body.detail)
+      ? body.detail.map((e) => e.msg).join(", ")
+      : body.detail || `Kural eklenemedi (HTTP ${r.status})`;
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+export async function deletePlaybook(id) {
+  const r = await fetch(`/api/v1/playbooks/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
+  if (r.status === 401) { clearToken(); throw new Error("Oturum süresi doldu."); }
+  if (r.status !== 204) {
+    const body = await r.json().catch(() => ({}));
+    throw new Error(body.detail || `Kural silinemedi (HTTP ${r.status})`);
+  }
+}
+
 export async function register(username, password) {
   const r = await fetch("/api/v1/auth/register", {
     method: "POST",

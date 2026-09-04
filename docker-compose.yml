@@ -21,6 +21,11 @@ services:
         required: false          # .env yoksa da ayağa kalkar (503 ile uyarır)
     environment:
       DATABASE_URL: postgresql+asyncpg://soc:${DB_PASSWORD:-soc}@db:5432/soc_assistant
+    # Host makinedeki servislere (host PC'de çalışan Splunk gibi) container
+    # içinden `host.docker.internal` ile erişilir. LAN IP'ye (DHCP ile değişir)
+    # bağlı kalmamak için SPLUNK_BASE_URL'de bu adı kullan.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       db:
         condition: service_healthy

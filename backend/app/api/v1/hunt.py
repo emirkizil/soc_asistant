@@ -17,11 +17,13 @@ from sse_starlette.sse import EventSourceResponse
 from app.api.deps import User, get_current_user, get_llm, get_siem
 from app.config import settings
 from app.core.rate_limit import TooManyRequests, get_limiter
-from app.hunting.playbooks import PLAYBOOKS
+from app.hunting.playbooks import PLAYBOOKS, from_custom_row
 from app.hunting.scanner import run_hunt
 from app.security.masking import Masker
+from app.security.spl_guard import SPLGuard
+from app.storage.audit import audit
 from app.storage.db import get_db
-from app.storage.models import Conversation, HuntReport
+from app.storage.models import Conversation, CustomPlaybook, HuntReport
 
 router = APIRouter(tags=["hunt"])
 
@@ -38,10 +40,24 @@ class PlaybookInfo(BaseModel):
     description: str
     mitre_techniques: list[str]
     default_severity: str
+    source: str = "builtin"           # "builtin" | "custom"
+    spl: str = ""                     # yalnızca custom'da doldurulur (kullanıcı düzenleyebilsin)
 
 
 class PlaybookCatalog(BaseModel):
     playbooks: list[PlaybookInfo]
+
+
+_SEVERITIES = {"düşük", "orta", "yüksek", "kritik"}
+
+
+class CustomPlaybookCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=200)
+    description: str = Field("", max_length=1000)
+    mitre_techniques: list[str] = Field(default_factory=list, max_length=10)
+    spl: str = Field(..., min_length=5, max_length=4000)
+    finding_threshold: int = Field(1, ge=1, le=100000)
+    default_severity: str = "orta"
 
 
 class BaselineRefreshResponse(BaseModel):
@@ -116,15 +132,104 @@ async def get_report_json(
 
 
 @router.get("/playbooks", response_model=PlaybookCatalog)
-async def list_playbooks(user: User = Depends(get_current_user)):
-    """Frontend Settings/Hunt UI için — hangi playbook'lar var, ne yapıyorlar."""
-    return PlaybookCatalog(playbooks=[
+async def list_playbooks(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Playbook kataloğu — yerleşik 7 + kullanıcının kendi özel kuralları.
+    Özel kurallar yalnızca sahibine döner (user-scoped)."""
+    items = [
         PlaybookInfo(
             id=p.id, name=p.name, description=p.description,
             mitre_techniques=p.mitre_techniques,
-            default_severity=p.default_severity,
+            default_severity=p.default_severity, source="builtin",
         ) for p in PLAYBOOKS
-    ])
+    ]
+    rows = (await db.execute(
+        select(CustomPlaybook).where(CustomPlaybook.user_id == user.id)
+        .order_by(CustomPlaybook.created_at)
+    )).scalars().all()
+    for r in rows:
+        items.append(PlaybookInfo(
+            id=f"custom:{r.id}", name=r.name, description=r.description or "",
+            mitre_techniques=list(r.mitre_techniques or []),
+            default_severity=r.default_severity, source="custom",
+            spl=r.spl_template,
+        ))
+    return PlaybookCatalog(playbooks=items)
+
+
+@router.post("/playbooks", response_model=PlaybookInfo, status_code=status.HTTP_201_CREATED)
+async def create_playbook(
+    req: CustomPlaybookCreate,
+    user: User = Depends(get_current_user),
+    siem=Depends(get_siem),
+    db: AsyncSession = Depends(get_db),
+):
+    """Kullanıcı özel hunting kuralı ekler.
+
+    GÜVENLİK: SPL, kaydedilmeden ÖNCE tam SPL Guard'dan geçer —
+    1) regex/yapısal (denylist, earliest zorunlu, subsearch derinliği)
+    2) AST (parser çıktısı, fail-closed).
+    Reddedilirse 400 + net sebep döner, DB'ye HİÇBİR ŞEY yazılmaz.
+    Çalışma anında da her playbook gibi tekrar denetlenir (defense-in-depth).
+    """
+    if req.default_severity not in _SEVERITIES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=f"Geçersiz şiddet: {req.default_severity}. "
+                                   f"Geçerli: {', '.join(_SEVERITIES)}")
+
+    # Katman 1 — regex/yapısal (adapter'a delege, dil-agnostik)
+    v = siem.regex_guard(req.spl)
+    if not v.allowed:
+        await audit(user.id, "-", "custom_playbook_rejected",
+                    {"stage": "regex", "reason": v.reason, "spl": req.spl})
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail=f"SPL güvenlik denetiminden geçmedi: {v.reason}")
+
+    # Katman 2 — AST (parser, fail-closed)
+    guard = SPLGuard(siem)
+    ast = await guard.check_ast(req.spl)
+    if not ast.allowed:
+        await audit(user.id, "-", "custom_playbook_rejected",
+                    {"stage": "ast", "reason": ast.reason, "spl": req.spl})
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            detail=f"SPL AST denetiminden geçmedi: {ast.reason}")
+
+    row = CustomPlaybook(
+        user_id=user.id, name=req.name, description=req.description,
+        mitre_techniques=req.mitre_techniques, spl_template=req.spl,
+        finding_threshold=req.finding_threshold,
+        default_severity=req.default_severity,
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    await audit(user.id, "-", "custom_playbook_created",
+                {"id": row.id, "name": row.name})
+    return PlaybookInfo(
+        id=f"custom:{row.id}", name=row.name, description=row.description or "",
+        mitre_techniques=list(row.mitre_techniques or []),
+        default_severity=row.default_severity, source="custom", spl=row.spl_template,
+    )
+
+
+@router.delete("/playbooks/{playbook_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_playbook(
+    playbook_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Kullanıcı yalnızca KENDİ özel kuralını silebilir. Yerleşik playbook silinemez."""
+    raw_id = playbook_id[len("custom:"):] if playbook_id.startswith("custom:") else playbook_id
+    row = await db.get(CustomPlaybook, raw_id)
+    if row is None or row.user_id != user.id:
+        # Başkasının/olmayan kuralı → 404 (varlık sızdırma yok)
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Kural bulunamadı")
+    await db.delete(row)
+    await db.commit()
+    await audit(user.id, "-", "custom_playbook_deleted", {"id": raw_id})
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/hunt")
