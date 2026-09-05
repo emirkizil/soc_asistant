@@ -26,11 +26,14 @@ class FakeSIEM:
     name = "fake"; query_language = "SPL"
 
     def __init__(self, rows_by_playbook: dict[str, int] | None = None,
-                 raise_on: str | None = None):
+                 raise_on: str | None = None, control_count: int = 0):
         # {playbook_id_or_query_fragment: satır sayısı}
         self.rows_by_playbook = rows_by_playbook or {}
         self.raise_on = raise_on
         self.executed: list[str] = []
+        # 0-sonuçta çalışan kontrol sorgusunun döneceği olay sayısı
+        # (>0 → şüpheli boş / doğrulanamadı).
+        self.control_count = control_count
 
     def regex_guard(self, q):
         from app.security.spl_guard import check_query
@@ -43,6 +46,20 @@ class FakeSIEM:
         self.executed.append(q)
         if self.raise_on and self.raise_on in q:
             raise RuntimeError("SIEM patladı")
+
+        # Kontrol/probe sorgusu: `... | stats count as n`
+        if "stats count as n" in q:
+            import re as _re
+            m = _re.search(r"(\w+)=\*", q)                # alan-varlık probe'u (F=*)
+            if m and m.group(1).lower() not in ("index", "host"):
+                # Playbook base filtre alanları (TicketEncryptionType vb.) test
+                # verisinde YOK → 0 → suspect. control_count>0 gerektirir.
+                n = 0
+            else:
+                n = self.control_count
+            yield QueryProgress(state="RUNNING", scanned=1, message="kontrol")
+            yield QueryResult(rows=[{"n": str(n)}], total_count=1, fields=["n"])
+            return
 
         # SPL fragment → satır sayısı eşleme
         rows = 0
@@ -509,3 +526,56 @@ class TestCustomPlaybooks:
                 assert r.status_code == 204
         finally:
             app.dependency_overrides.clear()
+
+
+# ===========================================================================
+# Hunt sessiz yanlış-negatif savunması (K-1, hunt tarafı)
+#
+# Playbook 0 satır döndü AMA omurgada olay VAR → "temiz" değil "doğrulanamadı".
+# Chat'teki kontrol sorgusunun hunt karşılığı.
+# ===========================================================================
+
+class TestHuntUnverified:
+    async def test_supheli_bos_unverified_isaretlenir(self):
+        from app.hunting.playbooks import by_id
+        p = by_id("kerberoasting_4769_rc4")
+        # Playbook 0 satır (fragment yok) AMA kontrol 40 olay döndürür
+        siem = FakeSIEM({}, control_count=40)
+        f = await _run_one_playbook(p, siem, SPLGuard(siem), None, "c-unv")
+        assert not f.is_finding
+        assert f.unverified is True
+        assert "40 olay" in f.unverified_reason
+
+    async def test_gercek_bos_unverified_degil(self):
+        from app.hunting.playbooks import by_id
+        p = by_id("kerberoasting_4769_rc4")
+        siem = FakeSIEM({}, control_count=0)     # omurga da boş
+        f = await _run_one_playbook(p, siem, SPLGuard(siem), None, "c-gen")
+        assert not f.is_finding
+        assert f.unverified is False
+
+    async def test_clean_briefing_unverified_ile_guvence_vermez(self):
+        # kerberoasting base filtresi TicketEncryptionType — probe örneğinde yok
+        # → suspect/unverified. 0 bulgu + doğrulanamadı → "hepsi temiz" DENMEZ.
+        siem = FakeSIEM({}, control_count=51)
+        events = [ev async for ev in run_hunt(
+            llm=FakeLLM(text="hepsi temiz!"), siem=siem, user_id="u",
+            conversation_id="c-unv-brief", playbook_ids=["kerberoasting_4769_rc4"],
+        )]
+        answer = next(e for e in events if e.type == "answer").data["text"]
+        assert "DOĞRULANAMADI" in answer
+        assert "tamamı temiz" not in answer
+        # LLM'e gidilmedi (sahte alarm koruması hâlâ geçerli)
+        assert "hepsi temiz!" not in answer
+
+    async def test_bulgu_varken_unverified_prompt_a_gider(self):
+        # 1 gerçek bulgu + 1 doğrulanamaz → LLM prompt'unda ikisi de olmalı
+        siem = FakeSIEM({"EventCode=4625": 20}, control_count=30)
+        llm = FakeLLM(text="brifing")
+        events = [ev async for ev in run_hunt(
+            llm=llm, siem=siem, user_id="u", conversation_id="c-mix",
+            playbook_ids=["brute_force_4625", "kerberoasting_4769_rc4"],
+        )]
+        # brute_force bulgu (20), kerberoasting 0 ama kontrol 30 → doğrulanamadı
+        assert "dogrulanamayanlar" in llm.last_prompt
+        assert "kerberoasting" in llm.last_prompt.lower()

@@ -20,10 +20,15 @@ from dataclasses import dataclass, field
 from typing import AsyncIterator
 
 from app.config import settings
-from app.core.orchestrator import Event, _get_query_cache
+from app.core.orchestrator import (
+    Event,
+    _classify_empty_result,
+    _get_query_cache,
+)
 from app.hunting.baseline import BaselineDelta, compare_to_baseline, load_baseline_stats
 from app.hunting.playbooks import PLAYBOOKS, HuntingPlaybook, Severity
 from app.hunting.report import build_markdown_report
+from app.hunting.shapes import classify_shape, local_source_note
 from app.llm.base import LLMProvider
 from app.security.framing import frame_untrusted
 from app.security.masking import Masker
@@ -47,6 +52,14 @@ def _bump_severity(current: Severity) -> Severity:
         return current
 
 
+def _max_severity(a: Severity, b: Severity) -> Severity:
+    """İki şiddetten daha yükseğini döndür (shape kuralı playbook default'unu
+    düşürmemeli, yükseltebilir)."""
+    ia = _SEVERITY_ORDER.index(a) if a in _SEVERITY_ORDER else 0
+    ib = _SEVERITY_ORDER.index(b) if b in _SEVERITY_ORDER else 0
+    return _SEVERITY_ORDER[max(ia, ib)]
+
+
 @dataclass
 class PlaybookFinding:
     playbook: HuntingPlaybook
@@ -58,6 +71,16 @@ class PlaybookFinding:
     sample_rows: list[dict] = field(default_factory=list)   # ilk N satır (özet)
     error: str | None = None       # koşamadıysa neden
     baseline: BaselineDelta | None = None  # sapma bilgisi (varsa)
+    # 0 satır döndü AMA omurgada (index+EventCode) veri VAR → "temiz" değil,
+    # "doğrulanamadı" (sorgu alan/filtre hatası olabilir). Sessiz yanlış-negatif
+    # savunmasının hunt tarafındaki karşılığı (K-1).
+    unverified: bool = False
+    unverified_reason: str | None = None
+    # Shape rules (v3 §6.4): alt-teknik, aksiyon ve bağlam VERİ ŞEKLİNDEN gelir.
+    refined_technique: str | None = None       # ör. "T1110.003" (playbook "T1110" yerine)
+    refined_technique_name: str | None = None  # ör. "Password Spraying"
+    actions: list[str] = field(default_factory=list)
+    shape_note: str | None = None              # ör. lokal-kaynak bağlamı (O-4)
 
     def to_llm_dict(self) -> dict:
         """LLM'e verilecek kompakt format — birebir raporlanabilir.
@@ -80,7 +103,18 @@ class PlaybookFinding:
             "top_values": self.summary,
             "rare": self.rare_rows[:3],
             "error": self.error,
+            "unverified": self.unverified,
+            "unverified_reason": self.unverified_reason,
         }
+        # Shape rules doldurduysa: alt-tekniği MITRE olarak ver + aksiyonlar.
+        # Böylece LLM MITRE/aksiyon UYDURMAZ, bu değerleri aynen kullanır.
+        if self.refined_technique:
+            d["mitre"] = [self.refined_technique]
+            d["technique_name"] = self.refined_technique_name
+        if self.actions:
+            d["actions"] = self.actions
+        if self.shape_note:
+            d["context_note"] = self.shape_note
         if self.baseline is not None and self.baseline.baseline_samples > 0:
             d["baseline"] = {
                 "avg": round(self.baseline.baseline_avg, 2),
@@ -148,6 +182,22 @@ async def _run_one_playbook(
             and final.total_count > p.escalate_if_over:
         severity = p.escalated_severity
 
+    # 4b) SESSİZ YANLIŞ-NEGATİF savunması (K-1, hunt tarafı): 0 satırda alan-
+    # farkındalıklı sınıflandırma. Yanlış ALAN (var olmayan) → "doğrulanamadı".
+    # Eşleşmeyen DEĞER (ör. RC4 yok) → gerçek temiz, unverified DEĞİL.
+    unverified = False
+    unverified_reason: str | None = None
+    if final.total_count == 0:
+        kind, base_count, missing = await _classify_empty_result(siem, p.spl)
+        if kind == "suspect":
+            n_txt = f"{base_count} olay" if base_count else "olaylar"
+            unverified = True
+            unverified_reason = (
+                f"Playbook 0 satır döndürdü ancak omurgada {n_txt} var ve sorgu "
+                f"var-olmayan alan(lar)a filtre koyuyor: {', '.join(missing)}. "
+                "Alan adı bu ortamla eşleşmiyor — 'temiz' sayılamaz."
+            )
+
     # 5) Baseline sapma tespiti — bugünkü sonucu son 14 gün ortalamasıyla kıyasla
     delta: BaselineDelta | None = None
     try:
@@ -160,10 +210,26 @@ async def _run_one_playbook(
     except Exception as e:                       # baseline yoksa akış devam
         pass
 
+    # 6) Shape rules — bulguyu veri şeklinden yorumla (alt-teknik/aksiyon/bağlam).
+    # Şiddet, alan-adı bağımsızlığı için maskelenmemiş özet satırları üzerinden.
+    refined_tech = refined_name = shape_note = None
+    actions: list[str] = []
+    if is_finding:
+        match = classify_shape(p.id, summary.rows)
+        if match is not None:
+            refined_tech = match.rule.technique
+            refined_name = match.rule.technique_name
+            actions = match.actions
+            severity = _max_severity(severity, match.rule.severity)
+        shape_note = local_source_note(summary.rows)
+
     return PlaybookFinding(
         playbook=p, row_count=final.total_count, severity=severity,
         is_finding=is_finding, summary=summary.stats,
         rare_rows=rare, sample_rows=sample, baseline=delta,
+        unverified=unverified, unverified_reason=unverified_reason,
+        refined_technique=refined_tech, refined_technique_name=refined_name,
+        actions=actions, shape_note=shape_note,
     )
 
 
@@ -177,11 +243,17 @@ def build_hunt_report_prompt(findings: list[PlaybookFinding]) -> str:
     şeyi kalmaz.
     """
     positives = [f for f in findings if f.is_finding and not f.error]
-    clean = [f for f in findings if not f.is_finding and not f.error]
+    unverified = [f for f in findings if f.unverified and not f.error]
+    clean = [f for f in findings if not f.is_finding and not f.error and not f.unverified]
     errored = [f for f in findings if f.error]
 
     payload = {
         "bulgular": [f.to_llm_dict() for f in positives],
+        "dogrulanamayanlar": [
+            {"playbook_name": f.playbook.name, "playbook_id": f.playbook.id,
+             "reason": f.unverified_reason}
+            for f in unverified
+        ],
         "temiz_cikanlar": [
             {"playbook_name": f.playbook.name, "playbook_id": f.playbook.id,
              "row_count": f.row_count}
@@ -197,10 +269,12 @@ def build_hunt_report_prompt(findings: list[PlaybookFinding]) -> str:
     return (
         f"Otomatik tarama modu {len(findings)} hunting playbook'u Splunk'ta "
         f"koşturdu. Sonuç: **{len(positives)} gerçek bulgu**, "
-        f"{len(clean)} temiz, {len(errored)} hata.\n\n"
-        "Veriler ÜÇ AYRI LİSTE hâlinde veriliyor. Bu ayrımı SEN YAPMA, "
+        f"{len(clean)} temiz, {len(unverified)} doğrulanamadı, {len(errored)} hata.\n\n"
+        "Veriler DÖRT AYRI LİSTE hâlinde veriliyor. Bu ayrımı SEN YAPMA, "
         "olduğu gibi kullan:\n"
         "- `bulgular` → SADECE buradakiler gerçek bulgudur\n"
+        "- `dogrulanamayanlar` → 0 satır döndü AMA ilgili olay ortamda VAR; "
+        "'temiz' DEĞİL, sorgu eşleşmemiş. Bunları asla 'tespit yok' diye yazma.\n"
         "- `temiz_cikanlar` → tespit YOK, bunları bulgu olarak YAZMA\n"
         "- `hatalar` → koşamadı, sonucu bilinmiyor\n\n"
         "MUTLAK KURALLAR:\n"
@@ -210,16 +284,21 @@ def build_hunt_report_prompt(findings: list[PlaybookFinding]) -> str:
         "2. Şiddet seviyesi SADECE `bulgular` içindeki `severity` alanından "
         "gelir. `temiz_cikanlar` için şiddet YAZMA (şiddetleri yoktur).\n"
         "3. MITRE ID'leri sadece playbook'un `mitre` alanından al, uydurma.\n"
-        "4. Bir playbook'u hem bulgu hem temiz listesinde YAZMA.\n\n"
+        "4. `dogrulanamayanlar` varsa yönetici özetinde bunu AÇIKÇA belirt — "
+        "tarama tam güvence vermiyor demektir.\n\n"
         "Brifing formatı:\n"
         "1) **Yönetici özeti** — 2-3 cümle. Bulgu yoksa bunu açıkça söyle; "
-        "bulgu varsa kritik/yüksek olanları öne çıkar.\n"
+        "bulgu varsa kritik/yüksek olanları öne çıkar; doğrulanamayan varsa uyar.\n"
         "2) **Bulgular** — `bulgular` listesindeki her öğe için: ne bulundu "
-        "(row_count + örnek satırlar), MITRE teknik(leri), şiddet, somut "
-        "aksiyon önerisi (hangi hesap incelenmeli, ne disable edilmeli).\n"
-        "3) **Temiz çıkanlar** — `temiz_cikanlar` listesini tek satırda özetle.\n"
-        "4) **Çalıştırılamayanlar** — `hatalar` varsa belirt, yoksa bu bölümü atla.\n"
-        "5) **Sonraki adım** — analistin dikkat etmesi gereken bir şey.\n\n"
+        "(row_count + örnek satırlar), MITRE teknik(leri), şiddet. Bir öğede "
+        "`technique_name`/`actions`/`context_note` varsa BUNLARI KULLAN — "
+        "alt-tekniği, aksiyon önerilerini ve bağlamı sen uydurma, verilen "
+        "listeyi aktar.\n"
+        "3) **Doğrulanamayanlar** — `dogrulanamayanlar` varsa listele, sorgunun "
+        "gözden geçirilmesi gerektiğini söyle. Yoksa bu bölümü atla.\n"
+        "4) **Temiz çıkanlar** — `temiz_cikanlar` listesini tek satırda özetle.\n"
+        "5) **Çalıştırılamayanlar** — `hatalar` varsa belirt, yoksa atla.\n"
+        "6) **Sonraki adım** — analistin dikkat etmesi gereken bir şey.\n\n"
         f"{frame}"
     )
 
@@ -233,22 +312,44 @@ def build_clean_briefing(findings: list["PlaybookFinding"]) -> str:
     harcar ve zamanla ürüne güvenmeyi bırakır. Bulgu yoksa yazacak yorum da
     yoktur; metni Python üretir.
     """
-    clean = [f for f in findings if not f.is_finding and not f.error]
     errored = [f for f in findings if f.error]
+    unverified = [f for f in findings if f.unverified and not f.error]
+    # 'Temiz' YALNIZCA gerçekten doğrulanmış (0 satır + omurga da 0) olanlar.
+    clean = [f for f in findings if not f.is_finding and not f.error and not f.unverified]
 
-    lines = ["## Otomatik Tarama Sonucu: bulgu yok", ""]
-    if errored:
+    # Başlık: doğrulanamayan varsa "bulgu yok" GÜVENCESİ VERİLEMEZ.
+    if unverified:
+        lines = ["## Otomatik Tarama Sonucu: KISMEN DOĞRULANAMADI", ""]
         lines.append(
-            f"**{len(clean)} playbook temiz çıktı, {len(errored)} playbook "
-            "çalıştırılamadı.** Çalışmayanların sonucu BİLİNMİYOR — "
-            "aşağıdaki 'temiz' değerlendirmesi onları KAPSAMAZ."
+            f"**{len(clean)} playbook temiz, {len(unverified)} playbook "
+            f"DOĞRULANAMADI"
+            + (f", {len(errored)} playbook çalıştırılamadı" if errored else "")
+            + ".** Doğrulanamayan playbook'lar 0 satır döndürdü AMA ilgili "
+            "olaylar ortamda mevcut — yani 'temiz' DEĞİL, sorgu eşleşmemiş. "
+            "Bu tarama tam bir güvence VERMEZ."
         )
     else:
-        lines.append(
-            f"**{len(clean)} playbook'un tamamı temiz çıktı.** Taranan "
-            "senaryolarda eşiği aşan bir olay tespit edilmedi."
-        )
+        lines = ["## Otomatik Tarama Sonucu: bulgu yok", ""]
+        if errored:
+            lines.append(
+                f"**{len(clean)} playbook temiz çıktı, {len(errored)} playbook "
+                "çalıştırılamadı.** Çalışmayanların sonucu BİLİNMİYOR — "
+                "aşağıdaki 'temiz' değerlendirmesi onları KAPSAMAZ."
+            )
+        else:
+            lines.append(
+                f"**{len(clean)} playbook'un tamamı temiz çıktı.** Taranan "
+                "senaryolarda eşiği aşan bir olay tespit edilmedi."
+            )
     lines.append("")
+
+    if unverified:
+        lines.append("### Doğrulanamayanlar (sorgu ortamla eşleşmedi)")
+        lines.append("")
+        for f in unverified:
+            lines.append(f"- **{f.playbook.name}** (`{f.playbook.id}`): "
+                         f"{f.unverified_reason}")
+        lines.append("")
 
     if clean:
         lines.append("### Temiz çıkanlar")
@@ -267,7 +368,13 @@ def build_clean_briefing(findings: list["PlaybookFinding"]) -> str:
 
     lines.append("### Sonraki adım")
     lines.append("")
-    if errored:
+    if unverified:
+        lines.append(
+            "Doğrulanamayan playbook'ların SPL'ini gözden geçir — alan adları bu "
+            "ortamla eşleşmiyor olabilir (ör. eski WinEventLog vs XmlWinEventLog). "
+            "Bu playbook'lar düzeltilmeden 'temiz' sonucu güvenilir değildir."
+        )
+    elif errored:
         lines.append(
             "Önce çalışmayan playbook'ları düzelt — tarama kapsamı eksik. "
             "Backend log'una bak: `docker compose logs backend | grep hunt_playbook_done`."
@@ -313,6 +420,7 @@ async def run_hunt(
             "id": p.id, "row_count": finding.row_count,
             "is_finding": finding.is_finding, "severity": finding.severity,
             "error": finding.error,
+            "unverified": finding.unverified,
         }
         if finding.baseline is not None and finding.baseline.baseline_samples > 0:
             payload["baseline"] = {

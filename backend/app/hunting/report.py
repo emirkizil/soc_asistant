@@ -82,14 +82,21 @@ def build_markdown_report(
         f"",
     ]
 
-    # Bulgu olanlar önce (severity sırasıyla), sonra temiz çıkanlar, sonra hata
+    # Sıra: bulgular → doğrulanamayanlar → temizler → hatalar
     order = {"kritik": 0, "yüksek": 1, "orta": 2, "düşük": 3}
+
+    def _rank(f: dict) -> int:
+        if f.get("is_finding"):
+            return 0
+        if f.get("error"):
+            return 3
+        if f.get("unverified"):
+            return 1
+        return 2
+
     sorted_findings = sorted(
         findings,
-        key=lambda f: (
-            0 if f.get("is_finding") else (2 if f.get("error") else 1),
-            order.get(f.get("severity") or "düşük", 9),
-        ),
+        key=lambda f: (_rank(f), order.get(f.get("severity") or "düşük", 9)),
     )
 
     for f in sorted_findings:
@@ -102,12 +109,15 @@ def build_markdown_report(
         sev = f.get("severity") or "düşük"
         is_finding = f.get("is_finding")
         error = f.get("error")
+        unverified = f.get("unverified")
 
         # Başlık ikonu
         if error:
             icon = "⚠️"
         elif is_finding:
             icon = "🚨"
+        elif unverified:
+            icon = "❓"
         else:
             icon = "✅"
 
@@ -115,8 +125,12 @@ def build_markdown_report(
         md.append("")
         if mitre:
             md.append("- **MITRE ATT&CK:** " + " · ".join(_mitre_link(t) for t in mitre))
-        md.append(f"- **Sonuç:** {row_count} satır — {_severity_badge(sev)}"
-                   if is_finding else f"- **Sonuç:** {row_count} satır — _bulgu yok_")
+        if is_finding:
+            md.append(f"- **Sonuç:** {row_count} satır — {_severity_badge(sev)}")
+        elif unverified:
+            md.append(f"- **Sonuç:** DOĞRULANAMADI — {f.get('unverified_reason', '')}")
+        else:
+            md.append(f"- **Sonuç:** {row_count} satır — _bulgu yok_")
         if error:
             md.append(f"- **Hata:** `{error}`")
         bl = f.get("baseline")

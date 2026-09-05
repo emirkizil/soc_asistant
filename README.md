@@ -25,6 +25,9 @@ MITRE ATT&CK matrisi + indirilebilir Markdown rapor.
   cardinality filtreli allowlist ile yakalanır
 - **Baseline sapma tespiti** — nightly biriktirilen playbook normali ile
   bugünkü sonuç kıyaslanır; sapmada şiddet bir kademe yükselir
+- **Playbook-first chat** — bilinen tekniklerde (spray, kerberoasting, lateral
+  movement...) model sıfırdan SPL yazmaz; deterministik preroute + `run_playbook`
+  tool'u ile doğrulanmış playbook'u çalıştırır, MITRE/şiddet oradan gelir
 - **SIEM abstraction** — `SplunkAdapter` + `ElasticAdapter` var, `WazuhAdapter`
   yazan biri orchestrator'a hiç dokunmaz (bkz. [CONTRIBUTING](CONTRIBUTING.md))
 - **LLM sağlayıcı soyutlaması** — Anthropic Claude *veya* lokal Ollama
@@ -130,7 +133,10 @@ uçtan uca sorgu yaşam döngüsü + rehber uyum tablosu).
 | Sorgu spam'i | Konuşma-scope'lu SPL sonuç cache (TTL 5dk) |
 | Sahte "hepsi temiz" hunt raporu | Tüm playbook'lar fail ise LLM'e çağrı yapılmaz, kullanıcıya net hata gösterilir |
 | Sahte alarm — 0 bulguda "ŞİDDET: YÜKSEK" | Hiç bulgu yoksa LLM'e çağrı yapılmaz, brifing deterministik üretilir; temiz playbook'un varsayılan şiddeti LLM'e hiç gönderilmez |
-| Sessiz yanlış-negatif — bozuk sorgu "tehdit yok"a dönsün | 0 satırda üst-küme kontrol sorgusu çalışır; omurgada (index+EventCode) olay VARSA sonuç "ŞÜPHELİ BOŞ" işaretlenir, model "tehdit yok" DİYEMEZ, doğru alanla tekrar dener (fail-closed sonuç yorumlama) |
+| Sessiz yanlış-negatif — bozuk sorgu "tehdit yok"a dönsün (chat) | 0 satırda üst-küme kontrol sorgusu çalışır; omurgada (index+EventCode) olay VARSA sonuç "ŞÜPHELİ BOŞ" işaretlenir, model "tehdit yok" DİYEMEZ, doğru alanla tekrar dener (fail-closed sonuç yorumlama) |
+| Sessiz yanlış-negatif — playbook bozuk ama "temiz" görünsün (hunt) | Aynı kontrol sorgusu her playbook'a uygulanır; 0 satır + omurgada olay VARSA playbook `unverified` (doğrulanamadı) işaretlenir, "hepsi temiz" brifingi yazılmaz |
+| Cevap metnindeki yıkıcı SPL (kopyala-yapıştır) | Nihai cevaptaki kod blokları taranır; `\|delete`/`outputlookup`/`sendemail` gibi komut içeren blok redakte edilir — guard sadece çalıştırılan değil, GÖSTERİLEN SPL'i de denetler |
+| Uydurma iddia — yanlış alt-teknik / şiddet / aksiyon (halüsinasyon) | Alt-teknik (T1110 → T1110.003), şiddet ve aksiyon önerileri VERİ ŞEKLİNDEN kural tabanlı çıkarılır (`hunting/shapes.py`); LLM yalnızca bu yapılandırılmış sonucu dile çevirir, karar vermez |
 
 ## Faz durumu
 
@@ -147,7 +153,7 @@ uçtan uca sorgu yaşam döngüsü + rehber uyum tablosu).
 ```bash
 cd backend
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
-.venv/Scripts/python -m pytest -v          # 289/289
+.venv/Scripts/python -m pytest -v          # 320/320
 ```
 
 ## Katkı

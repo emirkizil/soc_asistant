@@ -54,7 +54,7 @@ bulguları renklendiren, LLM ile konsolide SOC brifingi yazan, MITRE ATT&CK
 heatmap ve **indirilebilir Markdown rapor** üreten hazır bir hunting motoru.
 
 **Ölçülebilir kalite:**
-- 289 test (backend), MockTransport ile ağ trafiği yok
+- 320 test (backend), MockTransport ile ağ trafiği yok
 - Statik SPL eval: %70 doğruluk (`llama3.1:8b`, 30 soru)
 - Execution eval: %90 doğruluk (gerçek Splunk'ta, 10 soru)
 
@@ -189,7 +189,7 @@ soc_asistant/
 │   │   └── schemas/                   Pydantic request/response
 │   │       ├── ask.py, auth.py, connect.py, common.py, history.py
 │   │
-│   ├── tests/                         289 test
+│   ├── tests/                         320 test
 │   │   ├── conftest.py                autouse: in-memory SQLite + cache reset
 │   │   ├── test_security.py           SPLGuard + Masker + Framing (40)
 │   │   ├── test_adapters.py           Splunk MockTransport (30)
@@ -1062,7 +1062,7 @@ Kurulum: `~/.config/claude/claude_desktop_config.json`'a `mcpServers` girişi
 
 ## 14. Test Stratejisi
 
-### 14.1 Kırılım — 289 test
+### 14.1 Kırılım — 320 test
 
 | Kategori | Test | Kapsam |
 |---|---|---|
@@ -1271,7 +1271,7 @@ adı tablosu + 0 satır dönerse `_detect_field_name_mistakes` yakalayıcı ipuc
 
 ## Kapanış
 
-Rehberdeki 5 fazın 5'i tamamlandı. 289/289 test yeşil. Statik %70 + execution
+Rehberdeki 5 fazın 5'i tamamlandı. 320/320 test yeşil. Statik %70 + execution
 %90 SPL doğruluğu ölçüldü. Sistem `docker compose up` ile tek komutta ayağa
 kalkıyor, gerçek Splunk instance'ıyla lab'da doğrulandı, Claude Desktop'a
 MCP üzerinden bağlanabilir.

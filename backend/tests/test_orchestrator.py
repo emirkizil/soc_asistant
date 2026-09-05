@@ -59,14 +59,17 @@ class FakeSIEM:
     query_language = "SPL"
 
     def __init__(self, rows: list[dict] | None = None, fields: list[str] | None = None,
-                 control_count: int = 0):
+                 control_count: int = 0, present_fields: set[str] | None = None):
         self.rows = rows if rows is not None else [{"src_ip": "10.0.0.5", "count": "7"}]
         self.fields = fields or ["src_ip", "count"]
         self.executed: list[str] = []
         self.result_queue: list[list[dict]] | None = None   # sorgu başına satır listesi
-        # Kontrol sorgusunun (üst-küme sayımı) döneceği olay sayısı.
-        # 0 = gerçek boş (üst kümede de yok); >0 = şüpheli boş (yanlış-negatif).
+        # 0-sonuç sınıflandırması için:
+        #   control_count: base omurgasında (`<spine> | stats count as n`) olay sayısı.
+        #   present_fields: veride VAR OLAN alan adları. `<spine> F=* | stats count
+        #                   as n` → F present_fields'te ise >0, değilse 0 döner.
         self.control_count = control_count
+        self.present_fields = present_fields or set()
 
     def regex_guard(self, q):
         from app.security.spl_guard import check_query
@@ -80,11 +83,16 @@ class FakeSIEM:
 
     async def run_query(self, query: str, timeout: int = 120):
         self.executed.append(query)
-        # 0-sonuç doğrulaması için üretilen kontrol sorgusu: `| stats count as n`
+        # Kontrol/probe sorgusu: `... | stats count as n`
         if "stats count as n" in query:
+            import re as _re
+            m = _re.search(r"(\w+)=\*", query)               # alan-varlık probe'u (F=*)
+            if m and m.group(1).lower() not in ("index", "host"):
+                n = self.control_count if m.group(1) in self.present_fields else 0
+            else:
+                n = self.control_count                        # base sayımı
             yield QueryProgress(state="RUNNING", scanned=1, message="kontrol")
-            yield QueryResult(rows=[{"n": str(self.control_count)}],
-                              total_count=1, fields=["n"])
+            yield QueryResult(rows=[{"n": str(n)}], total_count=1, fields=["n"])
             return
         rows = self.result_queue.pop(0) if self.result_queue else self.rows
         yield QueryProgress(state="RUNNING", scanned=100, message="100 event tarandı")
@@ -348,10 +356,10 @@ class TestAgenticLoop:
         assert "GERÇEK bir 'kayıt yok'" in ikinci
 
     async def test_supheli_bos_tehdit_yok_demeyi_engeller(self, no_approval):
-        """SESSİZ YANLIŞ-NEGATİF savunması: sorgu 0 döndü ama üst-kümede olay VAR
-        → 'tehdit yok' YASAK, model doğru alanla tekrar denemeye zorlanır."""
-        # control_count=51 → şüpheli boş (yanlış alan/filtre)
-        siem = FakeSIEM(control_count=51)
+        """SESSİZ YANLIŞ-NEGATİF savunması: sorgu 0 döndü, base'de olay VAR ve
+        sorgu VAR OLMAYAN alana filtre koyuyor → 'tehdit yok' YASAK."""
+        # base'de 51 olay var; IpAddress alanı MEVCUT ama Account_Name YOK
+        siem = FakeSIEM(control_count=51, present_fields={"IpAddress"})
         siem.result_queue = [[]]                                   # asıl sorgu boş
         llm = FakeLLM([
             tool_use("index=main EventCode=4625 Account_Name=* earliest=-24h "
@@ -362,14 +370,13 @@ class TestAgenticLoop:
 
         hint = llm.calls[1][-1]["content"][0]["content"]
         assert "DOĞRULANAMADI" in hint
-        assert "51 olay VAR" in hint
-        assert "'tehdit yok'" in hint.lower() or "tehdit yok" in hint.lower()
-        # Account_Name yanlış alan ipucu da eklenmiş
-        assert "TargetUserName" in hint
+        assert "51 olay" in hint
+        assert "Account_Name" in hint                 # eksik alan raporlanır
+        assert "TargetUserName" in hint               # doğru alan ipucu
 
-    async def test_gercek_bos_kontrol_sorgusu_calisir(self, no_approval):
-        """Gerçek boşta kontrol sorgusu koşulur ve 'gerçek kayıt yok' denir."""
-        siem = FakeSIEM(control_count=0)
+    async def test_gercek_bos_base_bos_ise_genuine(self, no_approval):
+        """Base omurgasında hiç olay yok (control_count=0) → gerçek 'kayıt yok'."""
+        siem = FakeSIEM(control_count=0)              # base'de hiç olay yok
         siem.result_queue = [[]]
         llm = FakeLLM([tool_use(SORGU, call_id="t1"),
                        final("Bu aralıkta kayıt yok.")])
@@ -379,6 +386,22 @@ class TestAgenticLoop:
         hint = llm.calls[1][-1]["content"][0]["content"]
         assert "kayıt yok" in hint.lower()
         assert "DOĞRULANAMADI" not in hint
+
+    async def test_dogru_alan_deger_eslesmezse_gercek_bos(self, no_approval):
+        """Base'de olay VAR ama sorgu doğru alanı kullanıyor (değer eşleşmemiş)
+        → suspect DEĞİL, gerçek 'kayıt yok'. (RC4 yok senaryosu)"""
+        # base'de 4769 olayı var (control_count=1), TicketEncryptionType MEVCUT
+        siem = FakeSIEM(control_count=1, present_fields={"TicketEncryptionType"})
+        siem.result_queue = [[]]
+        llm = FakeLLM([
+            tool_use("index=main EventCode=4769 TicketEncryptionType=0x17 earliest=-24h "
+                     "| stats count", call_id="t1"),
+            final("RC4 ticket yok."),
+        ])
+        await collect(run_agent("soru", [], llm, siem, **RUN_KW))
+        hint = llm.calls[1][-1]["content"][0]["content"]
+        assert "DOĞRULANAMADI" not in hint            # alan mevcut → suspect değil
+        assert "kayıt yok" in hint.lower()
 
     async def test_eski_tool_resultlar_sonraki_cagrida_budanmis(self, no_approval, monkeypatch):
         monkeypatch.setattr(settings, "context_prune_after", 1)    # son 1 adım tam kalsın

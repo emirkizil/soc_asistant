@@ -49,6 +49,10 @@ class HuntingPlaybook:
     default_severity: Severity = "orta"
     escalate_if_over: int | None = None   # üzerine çıkılırsa şiddet "yüksek/kritik"a çekilir
     escalated_severity: Severity = "yüksek"
+    # Chat modu yönlendirmesi (O-5): soruyu bu playbook'a bağlayan anahtar
+    # kelimeler. Güçlü eşleşmede orchestrator modeli doğrudan run_playbook'a
+    # yönlendirir — böylece "çözülmüş problem" her seferinde yeniden çözülmez.
+    keywords: list[str] = field(default_factory=list)
 
     @property
     def spl(self) -> str:
@@ -94,6 +98,7 @@ PLAYBOOKS: list[HuntingPlaybook] = [
             "| where denemeler >= 5 | sort - denemeler | head 20"
         ),
         finding_threshold=1,
+        keywords=["brute force","password spray","spray","şifre deneme","parola deneme","başarısız giriş","failed login","4625","kaba kuvvet"],
         default_severity="orta",
         escalate_if_over=3,           # 3+ farklı hedef/kaynak → yüksek
         escalated_severity="yüksek",
@@ -111,6 +116,7 @@ PLAYBOOKS: list[HuntingPlaybook] = [
             "| where ServiceName!=\"krbtgt\" | sort - count"
         ),
         finding_threshold=1,
+        keywords=["kerberoasting","kerberoast","4769","service ticket","tgs","rc4","spn"],
         default_severity="yüksek",
         escalate_if_over=5,
         escalated_severity="kritik",
@@ -127,6 +133,7 @@ PLAYBOOKS: list[HuntingPlaybook] = [
             "| stats count by user | sort - count"
         ),
         finding_threshold=1,
+        keywords=["as-rep","asrep","as rep roasting","4768","preauth","tgt"],
         default_severity="yüksek",
     ),
     HuntingPlaybook(
@@ -141,6 +148,7 @@ PLAYBOOKS: list[HuntingPlaybook] = [
             "| sort - count"
         ),
         finding_threshold=5,
+        keywords=["hesap kilitlen","lockout","4740","kilitlenme","account locked"],
         default_severity="orta",
         escalate_if_over=10,
         escalated_severity="yüksek",
@@ -158,6 +166,7 @@ PLAYBOOKS: list[HuntingPlaybook] = [
             "by user | where hosts >= 3 | sort - hosts"
         ),
         finding_threshold=1,
+        keywords=["lateral movement","yanal hareket","yatay hareket","lateral","type 3","logontype 3","4624"],
         default_severity="yüksek",
         escalate_if_over=3,           # 3+ hesap yayılıyor → kritik
         escalated_severity="kritik",
@@ -174,6 +183,7 @@ PLAYBOOKS: list[HuntingPlaybook] = [
             "| where mvcount(codes)>=2"
         ),
         finding_threshold=1,
+        keywords=["yeni hesap","privileged account","ayrıcalıklı hesap","4720","4728","4732","yetki yükselt","persistence"],
         default_severity="yüksek",
     ),
     HuntingPlaybook(
@@ -189,6 +199,7 @@ PLAYBOOKS: list[HuntingPlaybook] = [
             "| sort - count | head 20"
         ),
         finding_threshold=1,
+        keywords=["özel ayrıcalık","special privilege","4672","ayrıcalık atama","privilege assigned"],
         default_severity="düşük",
         escalate_if_over=20,
         escalated_severity="orta",
@@ -198,6 +209,46 @@ PLAYBOOKS: list[HuntingPlaybook] = [
 
 def by_id(playbook_id: str) -> HuntingPlaybook | None:
     return next((p for p in PLAYBOOKS if p.id == playbook_id), None)
+
+
+def _normalize_tr(text: str) -> str:
+    """Türkçe küçültme + aksan sadeleştirme (keyword eşleşmesi için)."""
+    t = text.casefold()
+    for a, b in (("ı", "i"), ("ş", "s"), ("ğ", "g"), ("ü", "u"),
+                 ("ö", "o"), ("ç", "c"), ("â", "a")):
+        t = t.replace(a, b)
+    return t
+
+
+def preroute(question: str, playbooks: list[HuntingPlaybook] | None = None) -> str | None:
+    """Soruyu playbook keyword'lerine göre eşleştir (O-5 deterministik yönlendirme).
+
+    `llama3.1:8b` tool seçiminde güvenilir değil; bu yüzden LLM'den ÖNCE bir
+    eşleşme katmanı. Güçlü eşleşmede (>=2 keyword, ya da tek ama çok-kelimeli
+    spesifik bir ifade) playbook id döner; orchestrator modeli doğrudan o
+    playbook'a yönlendirir. Zayıf/çoklu eşleşmede None → LLM karar verir.
+    """
+    q = _normalize_tr(question)
+    scores: dict[str, int] = {}
+    for p in (playbooks if playbooks is not None else PLAYBOOKS):
+        hits = 0
+        for kw in p.keywords:
+            words = [w for w in _normalize_tr(kw).split() if w]
+            # Türkçe çekim için kelime-bazlı alt-dize eşleşmesi:
+            # "hesap kilitlen" → "hesaplar kilitlendi" içinde ("hesap"⊂"hesaplar").
+            if words and all(w in q for w in words):
+                # Çok-kelimeli spesifik ifade (ör. "password spray") daha güçlü
+                hits += 2 if len(words) > 1 else 1
+        if hits:
+            scores[p.id] = hits
+    if not scores:
+        return None
+    best = max(scores, key=scores.get)
+    # Tek net kazanan + yeterli güven → yönlendir. Beraberlik → LLM karar versin.
+    top = sorted(scores.values(), reverse=True)
+    if scores[best] >= 2 and (len(top) == 1 or top[0] > top[1]):
+        return best
+    return None
 
 
 # --- Kullanıcının özel playbook'ları (DB) -----------------------------------

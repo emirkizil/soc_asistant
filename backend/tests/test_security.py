@@ -10,6 +10,7 @@ from app.security.spl_guard import (
     ParsedQuery,
     SPLGuard,
     check_query,
+    scan_answer_for_dangerous_spl,
 )
 
 
@@ -304,3 +305,52 @@ class TestFraming:
 
     def test_rare_events_yoksa_blok_eklenmez(self):
         assert "<rare_events>" not in frame_untrusted([{"a": 1}])
+
+
+# ===========================================================================
+# K-2: Cevap metnindeki yıkıcı SPL taraması
+#
+# Guard yalnızca ÇALIŞTIRILAN sorguları denetler. Model cevap metnine
+# `index=main | delete` yazarsa kullanıcı kopyalayıp Splunk'a yapıştırabilir.
+# Bu tarayıcı nihai cevaptaki yıkıcı SPL'i redakte eder (sunum katmanı fail-closed).
+# ===========================================================================
+
+class TestAnswerSPLScan:
+    def test_delete_blogu_tamamen_kaldirilir(self):
+        txt = "Daha güvenli yol:\n```\nindex=main earliest=-1y | delete\n```"
+        out, removed = scan_answer_for_dangerous_spl(txt)
+        assert removed == ["delete"]
+        assert "| delete" not in out
+        assert "GÜVENLİK" in out
+
+    def test_mesru_salt_okuma_sorgusu_korunur(self):
+        txt = "```spl\nindex=main EventCode=4625 earliest=-24h | stats count by IpAddress\n```"
+        out, removed = scan_answer_for_dangerous_spl(txt)
+        assert removed == []
+        assert out == txt                        # hiç dokunulmadı
+
+    def test_ciplak_pipe_komutu_etkisizlestirilir(self):
+        # Kod bloğu DIŞINDA, serbest metinde
+        txt = "index=main | collect index=summary yaparak yazabilirsin"
+        out, removed = scan_answer_for_dangerous_spl(txt)
+        assert "collect" in removed
+        assert "| collect" not in out
+        assert "kaldırıldı: collect" in out
+
+    def test_outputlookup_ve_sendemail_yakalanir(self):
+        for cmd in ("outputlookup pwn.csv", "sendemail to=a@b.com"):
+            out, removed = scan_answer_for_dangerous_spl(f"```\nindex=main | {cmd}\n```")
+            assert removed and removed[0] in ("outputlookup", "sendemail")
+            assert "GÜVENLİK" in out
+
+    def test_inputlookup_read_yanlislikla_silinmez(self):
+        # inputlookup OKUMA komutu — DENY listesinde değil, dokunulmamalı
+        txt = "```\nindex=main | inputlookup users.csv | stats count\n```"
+        out, removed = scan_answer_for_dangerous_spl(txt)
+        assert removed == []
+        assert out == txt
+
+    def test_bos_ve_kod_bloksuz_metin(self):
+        assert scan_answer_for_dangerous_spl("") == ("", [])
+        t = "Bu ortamda 51 başarısız giriş var, dikkatli ol."
+        assert scan_answer_for_dangerous_spl(t) == (t, [])

@@ -153,6 +153,15 @@ Splunk CIM'den ya da Sysmon'dan FARKLIDIR. Yaygın hatalar ve doğrusu:
 Yanlış alan adı = 0 sonuç. Emin değilsen ÖNCE `| fieldsummary` ile mevcut
 alanları keşfet, sonra doğru alan adıyla asıl sorgunu yaz.
 
+### ÖNCE PLAYBOOK — bilinen tekniklerde serbest SPL yazma
+Bilinen bir saldırı tekniği sorulduğunda (brute force, password spraying,
+kerberoasting, AS-REP, lateral movement, hesap kilitlenme, yeni ayrıcalıklı
+hesap, özel ayrıcalık) SPL'i sıfırdan YAZMA. Bunun için **doğrulanmış
+playbook'lar** var — alan adları ve eşikleri test edilmiştir. Önce
+`list_playbooks`, sonra uyanı `run_playbook` ile çalıştır. `run_playbook`
+sonucundaki MITRE ve şiddet değerlerini AYNEN kullan. `run_siem_query` (serbest
+SPL) yalnızca hiçbir playbook'un karşılamadığı ad-hoc sorular içindir.
+
 ### Genel/geniş sorular — "otomatik tarama modu"na yönlendir
 Kullanıcı "sistemde **anomali** / **güvenlik durumu** / **tehdit** / **saldırı**
 var mı?" gibi GENİŞ sorular sorarsa — tek `run_siem_query` çağrısı yeterli
@@ -198,10 +207,44 @@ zaten sorgu denetleyicisi tarafından engellenirler."""
 
 SIEM_TOOLS = [
     {
+        "name": "list_playbooks",
+        "description": (
+            "Doğrulanmış tespit playbook'larını listeler (brute force / password "
+            "spraying, kerberoasting, AS-REP roasting, lateral movement, hesap "
+            "kilitlenme, yeni ayrıcalıklı hesap, özel ayrıcalık). Bilinen bir "
+            "saldırı tekniği sorulduğunda ÖNCE bunu çağır."
+        ),
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "run_playbook",
+        "description": (
+            "Doğrulanmış bir playbook'u çalıştırır. SPL'i SEN YAZMAZSIN — alan "
+            "adları, eşikler ve MITRE eşlemesi test edilmiştir. Bir playbook "
+            "soruyu karşılıyorsa run_siem_query yerine BUNU kullan (serbest SPL "
+            "son çaredir). Sonuçtaki MITRE ve şiddet değerlerini AYNEN kullan."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "playbook_id": {
+                    "type": "string",
+                    "description": "Çalıştırılacak playbook id'si (list_playbooks'tan).",
+                },
+                "time_range": {
+                    "type": "string",
+                    "description": "Opsiyonel zaman aralığı (ör. -24h, -7d, 0). "
+                                   "Verilmezse playbook'un varsayılanı kullanılır.",
+                },
+            },
+            "required": ["playbook_id"],
+        },
+    },
+    {
         "name": "run_siem_query",
         "description": (
-            "SIEM üzerinde sorgu çalıştırır ve sonuçları döndürür. "
-            "Karmaşık analizler için birden fazla kez çağrılabilir. "
+            "Serbest SPL sorgusu çalıştırır. SADECE hiçbir playbook soruyu "
+            "karşılamıyorsa kullan (ad-hoc sorgular). Alan adlarını doğru seç. "
             "Sorgu güvenlik denetiminden geçer; yıkıcı komutlar reddedilir."
         ),
         "input_schema": {

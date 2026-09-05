@@ -27,7 +27,11 @@ from app.llm.base import LLMProvider, LLMResponse, ToolCall
 from app.llm.prompts import SIEM_TOOLS, build_system_prompt
 from app.security.framing import frame_untrusted
 from app.security.masking import Masker
-from app.security.spl_guard import AST_UNVERIFIED, SPLGuard
+from app.security.spl_guard import (
+    AST_UNVERIFIED,
+    SPLGuard,
+    scan_answer_for_dangerous_spl,
+)
 from app.siem.base import QueryProgress, QueryResult, SIEMAdapter
 from app.siem.schema_discovery import get_cached_schema
 from app.core.query_cache import get_cache as _get_query_cache
@@ -166,6 +170,68 @@ def _build_control_query(spl: str) -> str | None:
     return "search " + " ".join(parts) + " | stats count as n"
 
 
+# Base search'teki `alan=değer` / `alan!=değer` filtreleri (omurga hariç).
+_BASE_FILTER_RE = re.compile(r'(\w+)\s*(?:!=|=)\s*(?:"[^"]*"|\S+)')
+_SPINE_FIELDS = {"index", "sourcetype", "source", "eventcode", "earliest", "latest", "host"}
+
+
+def _base_filter_fields(spl: str) -> list[str]:
+    """Base search'te (ilk pipe'tan önce) FİLTRE olarak kullanılan alan adları.
+
+    0-sonucun ayırt edici sinyali budur: 0 satır neredeyse her zaman bir
+    FİLTRE'den gelir (`| stats ... by <alan>` yanlış alanda null-grup döndürür,
+    0 değil). Bu alanlardan biri veride HİÇ YOKSA → yanlış alan (şüpheli).
+    Hepsi mevcut ama değer eşleşmiyorsa → gerçek temiz (ör. RC4 yok).
+    coalesce içindeki fallback alanlar hariç tutulur (kasıtlı).
+    """
+    base = spl.split("|", 1)[0]
+    base = re.sub(r"\([^)]*\)", " ", base)                   # OR gruplarını at
+    coalesce_args = set()
+    for m in re.finditer(r"coalesce\(([^)]*)\)", spl, re.IGNORECASE):
+        coalesce_args.update(a.strip() for a in m.group(1).split(","))
+    fields = []
+    for m in _BASE_FILTER_RE.finditer(base):
+        f = m.group(1)
+        if f.lower() in _SPINE_FIELDS or f in coalesce_args:
+            continue
+        if f not in fields:
+            fields.append(f)
+    return fields
+
+
+async def _classify_empty_result(siem: SIEMAdapter, spl: str) -> tuple[str, int | None, list[str]]:
+    """0-sonuç sınıflandırması: ('genuine' | 'suspect' | 'unknown', base_count, missing).
+
+    - 'suspect'  → base'de (index+EventCode) olay VAR ama sorgu var-olmayan bir
+                   ALANA filtre koyuyor (yanlış alan adı). 'tehdit yok' denemez.
+    - 'genuine'  → base'de olay yok, YA DA tüm filtre alanları mevcut (değer
+                   eşleşmemiş, ör. RC4 yok) → gerçek 'kayıt yok'.
+    - 'unknown'  → güvenli kontrol kurulamadı (index yok vb.).
+
+    Alan varlığı `F=*` ile Splunk'a sorulur — filtrelemeyle aynı çıkarımı
+    kullandığı için `| head 1` örnek-alan yaklaşımından daha sağlamdır (bir
+    alanın var olup olmadığı Splunk'ın alan çıkarımına göre belirlenir).
+    """
+    control = _build_control_query(spl)                      # search <spine> | stats count as n
+    if control is None or not siem.regex_guard(control).allowed:
+        return "unknown", None, []
+    base_count = await _run_control_count(siem, control)
+    if not base_count:                                       # base'de hiç olay yok
+        return "genuine", 0, []
+
+    spine = control.rsplit("|", 1)[0].strip()                # "search <spine>"
+    missing: list[str] = []
+    for f in _base_filter_fields(spl):
+        probe = f"{spine} {f}=* | stats count as n"          # alan mevcut mu?
+        if not siem.regex_guard(probe).allowed:
+            continue
+        if not await _run_control_count(siem, probe):        # F=* → 0 → alan absent
+            missing.append(f)
+    if missing:
+        return "suspect", base_count, missing
+    return "genuine", base_count, []                         # alanlar var, değer eşleşmemiş
+
+
 async def _run_control_count(siem: SIEMAdapter, control_spl: str) -> int | None:
     """Kontrol sorgusunu çalıştırıp `n` (toplam olay sayısı) döndürür.
     Hata olursa None (doğrulama atlanır — asıl akışı bloklamaz)."""
@@ -248,11 +314,40 @@ async def run_agent(
 
     schema = get_cached_schema()
     system = build_system_prompt(schema, siem.query_language)
+
+    # O-5 DETERMİNİSTİK YÖNLENDİRME: soru bilinen bir tekniğe güçlü uyuyorsa,
+    # modeli doğrudan doğrulanmış playbook'a yönlendir (küçük model tool seçiminde
+    # güvenilmez). Playbook'un SPL/alan/MITRE/şiddet'i test edilmiştir; model
+    # "çözülmüş problemi" sıfırdan çözmeye çalışmaz.
+    from app.hunting.playbooks import by_id as _pb_by_id, preroute as _preroute
+    routed_id = _preroute(question)
+    if routed_id and _pb_by_id(routed_id) is not None:
+        rp = _pb_by_id(routed_id)
+        system += (
+            f"\n\n## YÖNLENDİRME (öncelikli)\nBu soru doğrulanmış '{rp.name}' "
+            f"(`{routed_id}`) playbook'una uyuyor. İLK hamlen serbest SPL DEĞİL, "
+            f"`run_playbook('{routed_id}')` olmalı. Sonuçtaki MITRE ve şiddet "
+            "değerlerini aynen kullan."
+        )
+        await audit(user_id, conversation_id, "preroute", {"playbook": routed_id})
+
     messages = history + [{"role": "user", "content": question}]
 
     guard = SPLGuard(siem)                  # verdict cache konuşma boyunca yaşar
     max_iters = resolve_iteration_budget(question, mode)
     empty_tracker = {"count": 0}            # boş sonuç politikası sayacı (8.1)
+
+    async def _finalize(answer: str) -> str:
+        """Nihai cevap için ortak son işleme: maske geri çevir + yıkıcı SPL
+        redakte et (K-2). Her iki emit noktası (ana döngü + budget recovery)
+        buradan geçer."""
+        if masker:
+            answer = masker.unmask_text(answer)
+        answer, removed = scan_answer_for_dangerous_spl(answer)
+        if removed:
+            await audit(user_id, conversation_id, "answer_spl_redacted",
+                        {"commands": removed})
+        return answer
 
     for _iteration in range(max_iters):
         # Context pruning: eski tool result'ları YERİNDE özetle (Bölüm 8.2)
@@ -285,8 +380,7 @@ async def run_agent(
                 )
                 if not _is_trivial_answer(retry.text):
                     answer = retry.text
-            if masker:
-                answer = masker.unmask_text(answer)
+            answer = await _finalize(answer)
             await audit(user_id, conversation_id, "final_answer", {"length": len(answer)})
             yield Event("answer", {"text": answer})
             return
@@ -308,6 +402,22 @@ async def run_agent(
                     else:
                         result_payload = ev  # tool result string'i
                 tool_results.append(_tool_result(call.id, result_payload))
+            elif call.name == "run_playbook":
+                result_payload = "PLAYBOOK SONUÇSUZ: bilinmeyen hata."
+                async for ev in _handle_run_playbook(
+                    call, siem, guard, masker, user_id, conversation_id,
+                    empty_tracker, question,
+                ):
+                    if isinstance(ev, Event):
+                        yield ev
+                    else:
+                        result_payload = ev
+                tool_results.append(_tool_result(call.id, result_payload))
+            elif call.name == "list_playbooks":
+                catalog = await _playbook_catalog(user_id)
+                tool_results.append(
+                    _tool_result(call.id, json.dumps(catalog, ensure_ascii=False))
+                )
             elif call.name == "lookup_mitre_technique":
                 info = lookup_mitre(call.arguments.get("technique_id", ""))
                 tool_results.append(
@@ -328,6 +438,90 @@ async def run_agent(
         llm, system, messages, masker, user_id, conversation_id
     ):
         yield ev
+
+
+async def _playbook_catalog(user_id: str) -> list[dict]:
+    """list_playbooks tool çıktısı — yerleşik + kullanıcının özel playbook'ları."""
+    from app.hunting.playbooks import PLAYBOOKS, load_user_playbooks
+    cat = list(PLAYBOOKS) + await load_user_playbooks(user_id)
+    return [
+        {"id": p.id, "name": p.name, "description": p.description,
+         "mitre": p.mitre_techniques}
+        for p in cat
+    ]
+
+
+async def _resolve_playbook(playbook_id: str, user_id: str):
+    """Yerleşik VEYA kullanıcının özel playbook'unu id ile bul."""
+    from app.hunting.playbooks import by_id, load_user_playbooks
+    p = by_id(playbook_id)
+    if p is not None:
+        return p
+    for up in await load_user_playbooks(user_id):
+        if up.id == playbook_id:
+            return up
+    return None
+
+
+async def _handle_run_playbook(
+    call: ToolCall, siem: SIEMAdapter, guard: SPLGuard, masker: Masker | None,
+    user_id: str, conversation_id: str, empty_tracker: dict, question: str,
+) -> AsyncIterator:
+    """run_playbook tool'u: doğrulanmış playbook SPL'ini çalıştırır (O-5).
+
+    SPL'i model yazmaz — playbook'tan gelir (test edilmiş alan adları/eşikler).
+    Sonuca playbook'un DOĞRULANMIŞ metadata'sı (MITRE, şiddet, eşik) eklenir ki
+    model bunları uydurmasın, aynen kullansın. Yürütme normal `_handle_query`
+    yaşam döngüsünden geçer (guard + onay + kontrol sorgusu + özet + çerçeve)."""
+    pid = call.arguments.get("playbook_id", "")
+    p = await _resolve_playbook(pid, user_id)
+    if p is None:
+        yield (f"PLAYBOOK BULUNAMADI: '{pid}'. Önce `list_playbooks` çağırıp "
+               "geçerli bir id kullan.")
+        return
+
+    spl = p.spl
+    time_range = call.arguments.get("time_range")
+    if time_range:
+        spl = re.sub(r"earliest=\S+", f"earliest={time_range}", spl)
+
+    await audit(user_id, conversation_id, "run_playbook",
+                {"playbook": pid, "time_range": time_range})
+
+    synthetic = ToolCall(id=call.id, name="run_siem_query",
+                         arguments={"query": spl, "purpose": f"Doğrulanmış playbook: {p.name}"})
+    result_str = "PLAYBOOK SONUÇSUZ."
+    async for ev in _handle_query(synthetic, siem, guard, masker,
+                                  user_id, conversation_id, empty_tracker, question):
+        if isinstance(ev, Event):
+            yield ev
+        else:
+            result_str = ev              # tool result string'i
+
+    # Doğrulanmış metadata + shape rules (alt-teknik/aksiyon/bağlam veri şeklinden).
+    from app.hunting.shapes import classify_shape, local_source_note
+    esc = (f" → {p.escalated_severity} ({p.escalate_if_over}+ satır üstünde)"
+           if getattr(p, "escalate_if_over", None) else "")
+    lines = [
+        "[DOĞRULANMIŞ PLAYBOOK — aşağıdaki MITRE/şiddet/aksiyon değerlerini "
+        "AYNEN kullan, uydurma]",
+        f"Ad: {p.name} | Bulgu eşiği: {p.finding_threshold} satır | "
+        f"Varsayılan şiddet: {p.default_severity}{esc}",
+    ]
+    cached = _get_query_cache().get(conversation_id, spl)
+    rows = cached.rows if cached else []
+    match = classify_shape(p.id, rows) if rows else None
+    if match is not None:
+        lines.append(f"ALT-TEKNİK (veri şeklinden): {match.rule.technique} "
+                     f"({match.rule.technique_name}) | şiddet: {match.rule.severity}")
+        lines.append("AKSİYON ÖNERİLERİ (bu listeyi aktar, kendin uydurma):")
+        lines += [f"  - {a}" for a in match.actions]
+    else:
+        lines.append(f"MITRE: {', '.join(p.mitre_techniques) or '-'}")
+    note = local_source_note(rows) if rows else None
+    if note:
+        lines.append(f"BAĞLAM: {note}")
+    yield "\n".join(lines) + "\n\n" + result_str
 
 
 async def _budget_recovery(llm, system, messages, masker, user_id, conversation_id):
@@ -357,6 +551,10 @@ async def _budget_recovery(llm, system, messages, masker, user_id, conversation_
     answer = response.text or "Maksimum sorgu sayısına ulaşıldı, analiz tamamlanamadı."
     if masker:
         answer = masker.unmask_text(answer)
+    # K-2: budget recovery cevabında da yıkıcı SPL redaksiyonu
+    answer, removed = scan_answer_for_dangerous_spl(answer)
+    if removed:
+        await audit(user_id, conversation_id, "answer_spl_redacted", {"commands": removed})
     await audit(user_id, conversation_id, "budget_recovery_answer", {"length": len(answer)})
     yield Event("answer", {"text": answer})
 
@@ -490,46 +688,42 @@ async def _handle_query(
         empty_tracker["count"] += 1
         field_hint = _detect_field_name_mistakes(query)
 
-        # Üst-küme kontrolü: aynı index+EventCode omurgasında veri var mı?
-        control = _build_control_query(query)
-        base_count: int | None = None
-        if control is not None and siem.regex_guard(control).allowed:
-            base_count = await _run_control_count(siem, control)
-            await audit(user_id, conversation_id, "empty_result_control",
-                        {"query": query, "control": control, "base_count": base_count})
+        # Alan-farkındalıklı sınıflandırma: yanlış ALAN mı, eşleşmeyen DEĞER mi?
+        kind, base_count, missing = await _classify_empty_result(siem, query)
+        await audit(user_id, conversation_id, "empty_result_control",
+                    {"query": query, "kind": kind,
+                     "base_count": base_count, "missing": missing})
 
-        if base_count and base_count > 0:
-            # ŞÜPHELİ boş — üst kümede olay VAR ama bu sorgu 0 döndü. FAIL-CLOSED:
-            # 'tehdit yok' YASAK; model doğru alan/filtreyle tekrar denemeli.
+        if kind == "suspect":
+            # ŞÜPHELİ boş — base'de olay VAR ama sorgu var-olmayan bir ALANA
+            # filtre koyuyor. FAIL-CLOSED: 'tehdit yok' YASAK.
+            n_txt = f"{base_count} olay" if base_count else "olaylar"
             msg = (
-                f"⚠️ SORGU DOĞRULANAMADI — 'tehdit yok' SONUCUNA VARMA. "
+                "⚠️ SORGU DOĞRULANAMADI — 'tehdit yok' SONUCUNA VARMA. "
                 f"Bu sorgu 0 satır döndürdü, AMA aynı index+EventCode omurgasında "
-                f"{base_count} olay VAR (kontrol: `{control}`). Yani ortamda kayıt "
-                "YOK değil — senin sorgun bu olaylarla EŞLEŞMEDİ. En olası sebep: "
-                "yanlış ALAN ADI (eski WinEventLog vs XmlWinEventLog) ya da aşırı dar "
-                "bir filtre/eşik. Doğru alanlarla tekrar dene. Bilinçli olarak dar "
-                "filtrelediysen (belirli bir IP/kullanıcı) bunu kullanıcıya AÇIKÇA "
-                "söyle; sessizce 'temiz' rapor verme."
+                f"{n_txt} VAR ve sorgun VAR OLMAYAN alan(lar)a filtre koyuyor: "
+                f"{', '.join(missing)}. Yani ortamda kayıt YOK değil — yanlış ALAN "
+                "ADI kullandın (muhtemelen eski WinEventLog vs XmlWinEventLog). "
+                "Doğru alanlarla tekrar dene; sessizce 'temiz' rapor verme."
             )
             if field_hint:
                 msg += f"\n\nİPUCU: {field_hint}"
             else:
                 msg += ("\n\nİPUCU: XmlWinEventLog alan adları — kullanıcı=`TargetUserName`, "
-                        "kaynak IP=`IpAddress`, bilgisayar=`Computer`. `stats ... by` "
-                        "alanlarını ve `where` eşiklerini gözden geçir.")
+                        "kaynak IP=`IpAddress`, bilgisayar=`Computer`.")
             yield msg
             return
 
-        # GERÇEK boş (üst küme de 0, ya da kontrol kurulamadı): güvenle 'yok' denebilir.
+        # GERÇEK boş (base'de olay yok YA DA filtre alanları mevcut, değer eşleşmemiş).
         if empty_tracker["count"] >= 2:
-            msg = ("Sorgu yine 0 satır döndürdü (ardışık ikinci boş sonuç) ve kontrol "
-                   "sorgusu da üst-kümede olay bulamadı — bu GERÇEK bir 'kayıt yok'. "
-                   "Yeni sorgu deneme; kullanıcıya durumu net açıkla.")
+            msg = ("Sorgu yine 0 satır döndürdü (ardışık ikinci boş sonuç) ve alan "
+                   "doğrulaması geçti — bu GERÇEK bir 'kayıt yok'. Yeni sorgu deneme; "
+                   "kullanıcıya durumu net açıkla.")
         else:
-            msg = ("Sorgu 0 satır döndürdü. Kontrol sorgusu üst-kümede de olay bulamadı, "
-                   "yani bu muhtemelen gerçek bir 'kayıt yok'. Yine de bir kez "
-                   "doğrulayabilirsin (zaman aralığını genişlet / alternatif index); "
-                   "o da boşsa kullanıcıya 'bu aralıkta kayıt yok' de.")
+            msg = ("Sorgu 0 satır döndürdü ve alan adları doğru — bu muhtemelen gerçek "
+                   "bir 'kayıt yok'. Yine de bir kez doğrulayabilirsin (zaman aralığını "
+                   "genişlet / alternatif index); o da boşsa kullanıcıya 'bu aralıkta "
+                   "kayıt yok' de.")
         if field_hint:
             msg += f"\n\nİPUCU: {field_hint}"
         yield msg

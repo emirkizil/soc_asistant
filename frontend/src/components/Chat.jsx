@@ -74,6 +74,8 @@ export default function Chat() {
         let summary;
         if (d.error) {
           summary = `${d.id} — hata: ${d.error}`;
+        } else if (d.unverified) {
+          summary = `${d.id} — 0 satır ama omurgada olay var (doğrulanamadı)`;
         } else {
           summary = `${d.id} — ${d.row_count} satır${d.is_finding ? ` (${d.severity})` : ""}`;
           if (d.baseline?.is_deviation) {

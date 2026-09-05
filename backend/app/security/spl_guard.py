@@ -76,6 +76,52 @@ def _extract_commands(spl: str) -> list[str]:
     return commands
 
 
+# ---------------------------------------------------------------------------
+# Cevap metni taraması (K-2) — modelin PROSE içine yazdığı yıkıcı SPL
+# ---------------------------------------------------------------------------
+# Guard yalnızca ÇALIŞTIRILAN sorguları denetler. Ama model, cevap metnine
+# `index=main | delete` gibi bir blok yazarsa kullanıcı bunu kopyalayıp
+# Splunk'a yapıştırabilir — guard hiç devreye girmez. Bu iki tarayıcı, nihai
+# cevaptaki yıkıcı SPL'i (kod bloğu VE serbest metin) redakte eder.
+_CODE_BLOCK_RE = re.compile(r"```(.*?)```", re.DOTALL)
+_BARE_DENY_RE = re.compile(
+    r"\|\s*(" + "|".join(sorted(DENY_COMMANDS)) + r")\b", re.IGNORECASE)
+
+
+def scan_answer_for_dangerous_spl(text: str) -> tuple[str, list[str]]:
+    """Nihai cevaptaki yıkıcı SPL'i redakte eder (fail-closed sunum katmanı).
+
+    İki geçiş: (1) ```...``` kod blokları — DENY komut içeren blok tamamen
+    kaldırılıp uyarıyla değiştirilir; (2) blok dışında kalan çıplak `| delete`
+    vb. pipe komutları token bazında etkisizleştirilir. Meşru salt-okuma SPL
+    örnekleri (index=, stats, where...) DOKUNULMADAN kalır — yalnızca yıkıcı/
+    dışarı-veri komutları hedeflenir.
+
+    Döner: (temizlenmiş_metin, kaldırılan_komutlar).
+    """
+    if not text:
+        return text, []
+    removed: set[str] = set()
+
+    def _redact_block(m: "re.Match") -> str:
+        bad = sorted({c for c in _extract_commands(m.group(1)) if c in DENY_COMMANDS})
+        if not bad:
+            return m.group(0)                       # zararsız blok — dokunma
+        removed.update(bad)
+        return ("`[⚠️ GÜVENLİK: bu sorgu bloğu yıkıcı komut ("
+                + ", ".join(bad) + ") içerdiği için kaldırıldı. Bu sistem "
+                "yalnızca OKUMA yapar; böyle bir sorgu çalıştırılamaz.]`")
+
+    cleaned = _CODE_BLOCK_RE.sub(_redact_block, text)
+
+    def _neutralize(m: "re.Match") -> str:
+        removed.add(m.group(1).lower())
+        return "| [kaldırıldı: " + m.group(1).lower() + "]"
+
+    cleaned = _BARE_DENY_RE.sub(_neutralize, cleaned)
+    return cleaned, sorted(removed)
+
+
 def check_query(spl: str) -> GuardVerdict:
     warnings: list[str] = []
     stripped = spl.strip()
