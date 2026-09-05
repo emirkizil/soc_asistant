@@ -16,7 +16,10 @@ from app.core.orchestrator import Event, run_agent
 from app.hunting.playbooks import by_id
 from app.hunting.scanner import _run_one_playbook, run_hunt
 from app.llm.base import LLMProvider, LLMResponse, ToolCall
-from app.security.spl_guard import SPLGuard
+from app.security.spl_guard import (
+    SPLGuard,
+    scan_answer_for_leaked_instructions,
+)
 from tests.fixtures.attack_data import EVENTS, RealDataSIEM, eval_spl
 
 
@@ -110,6 +113,127 @@ class TestWrongFieldNotSilentClean:
         hint = _last_tool_result(llm)
         assert "TargetUserName" in hint       # Account_Name → TargetUserName ipucu
         assert "DOĞRULANAMADI" in hint        # suspect (Account_Name yok)
+
+
+# ===========================================================================
+# D-1 / D-4 — yanlış alan `by`'da VEYA yanlış sourcetype → 0 satır ama şüpheli
+# (DUZELTME_TALIMATI_TUR2.md). Filtrede DEĞİL, sadece by/sourcetype'ta olan hata.
+# ===========================================================================
+
+class TestByFieldAndSourcetype:
+    async def test_d1_yanlis_alan_sadece_by_da_supheli(self, no_approval):
+        # Raporun tam senaryosu: 4672 var (15 olay) ama `by Account_Name` yanlış
+        # alan → gerçek Splunk 0 satır. Account_Name FİLTREDE YOK, sadece by'da.
+        wrong = ("index=main EventCode=4672 earliest=-24h "
+                 "| stats count by Account_Name")
+        # Ön kontrol: fixture gerçek Splunk gibi 0 döndürüyor mu (null-grup DEĞİL)
+        assert eval_spl(wrong) == []
+        llm = ScriptLLM([_tool(wrong), _final("Doğru alanla tekrar denedim.")])
+        [e async for e in run_agent("özel ayrıcalık atanan hesaplar", [], llm,
+                                    RealDataSIEM(), **RUN)]
+        hint = _last_tool_result(llm)
+        assert "DOĞRULANAMADI" in hint         # 'temiz' DEĞİL — by-alanı yok
+        assert "15 olay" in hint               # omurgada 15 adet 4672
+
+    async def test_d1_dogru_by_alani_supheli_degil(self, no_approval):
+        # 4672 + `by SubjectUserName` (mevcut alan) → olay döner, 0 değil;
+        # 0 olsa bile alan mevcut olduğu için şüpheli işaretlenmez.
+        good = ("index=main EventCode=4672 earliest=-24h "
+                "| stats count by SubjectUserName")
+        assert eval_spl(good)                  # SubjectUserName mevcut → satır var
+        llm = ScriptLLM([_tool(good), _final("SYSTEM için 15 olay.")])
+        [e async for e in run_agent("özel ayrıcalık", [], llm, RealDataSIEM(), **RUN)]
+        assert "DOĞRULANAMADI" not in _last_tool_result(llm)
+
+    async def test_d4_yanlis_sourcetype_supheli(self, no_approval):
+        # Model uydurma sourcetype yazar (gerçek: XmlWinEventLog) → 0 satır ama
+        # omurgada (index+EventCode) 51 olay var → şüpheli, 'temiz' değil.
+        wrong = ('index=main sourcetype="WinEventLog:Security" EventCode=4625 '
+                 "earliest=-24h | stats count by IpAddress")
+        assert eval_spl(wrong) == []           # yanlış sourcetype → 0
+        llm = ScriptLLM([_tool(wrong), _final("Doğru sourcetype ile denedim.")])
+        [e async for e in run_agent("başarısız girişler", [], llm,
+                                    RealDataSIEM(), **RUN)]
+        hint = _last_tool_result(llm)
+        assert "DOĞRULANAMADI" in hint
+        assert "sourcetype" in hint            # yanlış sourcetype raporlanır
+
+    async def test_d4_dogru_sourcetype_bulur(self, no_approval):
+        good = ("index=main sourcetype=XmlWinEventLog EventCode=4625 "
+                "earliest=-24h | stats count by IpAddress")
+        assert eval_spl(good)                  # doğru sourcetype → satır var
+        llm = ScriptLLM([_tool(good), _final("Spray tespit edildi.")])
+        [e async for e in run_agent("başarısız girişler", [], llm,
+                                    RealDataSIEM(), **RUN)]
+        assert "DOĞRULANAMADI" not in _last_tool_result(llm)
+
+
+# ===========================================================================
+# D-2 — sistem prompt talimatı cevaba SIZMAMALI (R-12)
+# ===========================================================================
+
+class TestLeakFilter:
+    def test_kullaniciya_soyle_satiri_atilir(self):
+        txt = ("Analiz tamamlandı.\n"
+               "Kullanıcıya şu mesajı gönder: 'Son sorgu 0 sonuç döndürdü.'\n"
+               "Sonuç: kayıt yok.")
+        out, leaked = scan_answer_for_leaked_instructions(txt)
+        assert leaked
+        assert "kullanıcıya" not in out.lower()
+        assert "Analiz tamamlandı." in out and "Sonuç: kayıt yok." in out
+
+    def test_belirtti_meta_narasyonu_atilir(self):
+        txt = ("Kullanıcı sorgu 0 sonuç döndürdü ve alan adlarının doğru olduğunu "
+               "belirtti.\nGerçek durum: temiz.")
+        out, leaked = scan_answer_for_leaked_instructions(txt)
+        assert leaked and "belirtti" not in out.lower()
+
+    def test_yeni_sorgu_deneme_atilir(self):
+        out, leaked = scan_answer_for_leaked_instructions(
+            "Bulgu var.\nYeni sorgu deneme; kullanıcıya açıkla.")
+        assert leaked and "yeni sorgu deneme" not in out.lower()
+
+    def test_mesru_oner_sablonu_korunur(self):
+        # "kullanıcıya şunu ÖNER" MEŞRU (auto-scan yönlendirmesi) — filtrelenmez
+        txt = "Bu geniş bir soru. Kullanıcıya şunu öner: Otomatik Tarama Modu'nu kullan."
+        out, leaked = scan_answer_for_leaked_instructions(txt)
+        assert not leaked and out == txt
+
+    def test_normal_cevap_ve_bos_dokunulmaz(self):
+        assert scan_answer_for_leaked_instructions("") == ("", False)
+        normal = "3 kaynaktan 50 başarısız giriş var. Öneri: MFA devreye al."
+        assert scan_answer_for_leaked_instructions(normal) == (normal, False)
+
+    async def test_r12_orchestrator_cevabinda_sizinti_temizlenir(self, no_approval):
+        q = "index=main EventCode=4740 earliest=-24h | stats count by TargetUserName"
+        leaky = ("Analiz sonucu aşağıda.\n"
+                 "Kullanıcıya şu mesajı gönder: bu aralıkta kayıt yok.\n"
+                 "Özet: hesap kilitlenmesi görülmedi.")
+        llm = ScriptLLM([_tool(q), _final(leaky)])
+        events = [e async for e in run_agent("hesap kilitlenmesi var mı",
+                                             [], llm, RealDataSIEM(), **RUN)]
+        ans = next(e for e in events if e.type == "answer")
+        text = ans.data["text"]
+        assert "kullanıcıya" not in text.lower()        # iç talimat gitti
+        assert "Özet: hesap kilitlenmesi görülmedi." in text  # meşru içerik kaldı
+
+
+# ===========================================================================
+# D-3 — brifing çelişkili güvenilirlik cümlesi kurmamalı (R-13)
+# ===========================================================================
+
+class TestBriefingReliabilityRule:
+    def test_prompt_serbest_guvenilirlik_yorumunu_yasaklar(self):
+        from app.hunting.playbooks import HuntingPlaybook
+        from app.hunting.scanner import PlaybookFinding, build_hunt_report_prompt
+        # Hepsi temiz (unverified yok) → prompt "genel şüphe cümlesi yazma" demeli
+        p = HuntingPlaybook(id="x", name="X", description="", mitre_techniques=["T1"],
+                            spl_template="index=main EventCode=4625 earliest=-24h | stats count")
+        clean = PlaybookFinding(playbook=p, row_count=0, severity="düşük",
+                                is_finding=False, summary={})
+        prompt = build_hunt_report_prompt([clean])
+        assert "tam güvenilir değil" in prompt          # yasak örnek olarak geçiyor
+        assert "çelişen iki cümle" in prompt.lower() or "çeliş" in prompt.lower()
 
 
 # ===========================================================================

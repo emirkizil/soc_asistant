@@ -351,9 +351,11 @@ class TestAgenticLoop:
 
         ilk = llm.calls[1][-1]["content"][0]["content"]
         ikinci = llm.calls[2][-1]["content"][0]["content"]
-        assert "gerçek bir 'kayıt yok'" in ilk                     # 1. boş: gerçek yok
-        assert "ardışık ikinci" in ikinci                          # 2. boş: kullanıcıya dön
-        assert "GERÇEK bir 'kayıt yok'" in ikinci
+        assert "gerçek 'kayıt yok'" in ilk                         # 1. boş: gerçek yok
+        assert "ardışık ikinci" in ikinci                          # 2. boş: kesin yok
+        assert "GERÇEK 'kayıt yok'" in ikinci
+        # D-2: ipuçları emir kipinde OLMAMALI (küçük model papağanlamasın)
+        assert "kullanıcıya" not in (ilk + ikinci).lower()
 
     async def test_supheli_bos_tehdit_yok_demeyi_engeller(self, no_approval):
         """SESSİZ YANLIŞ-NEGATİF savunması: sorgu 0 döndü, base'de olay VAR ve

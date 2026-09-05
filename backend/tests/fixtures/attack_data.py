@@ -108,8 +108,11 @@ def _match_base(base: str, events: list[dict]) -> list[dict]:
 
     # Tekil field=value / field!=value filtreleri
     for field, op, val in _FILTER_RE.findall(base_noparen):
-        if field in ("index", "earliest", "latest", "sourcetype", "source"):
+        if field in ("index", "earliest", "latest", "source"):
             continue                                   # omurga/zaman — atla
+        # sourcetype GERÇEK filtre olarak uygulanır: tüm event'ler
+        # sourcetype="XmlWinEventLog"; yanlış sourcetype (ör.
+        # "WinEventLog:Security") → 0 satır (Splunk davranışı, D-4).
         val = val.strip('"')
         if val == "*":                                 # alan mevcut ve boş değil
             out = [e for e in out if e.get(field)]
@@ -153,7 +156,12 @@ def _apply_stats(stage: str, rows: list[dict]) -> list[dict]:
 
     groups: dict[tuple, list[dict]] = {}
     for r in rows:
-        key = tuple(str(r.get(f, "")) for f in by_fields)
+        # Splunk: `stats ... by X` alanı X'i OLMAYAN event'leri hariç tutar —
+        # null-grup ÜRETMEZ. Hiçbir event'te X yoksa → 0 satır (yanlış-alan
+        # bug'ının gerçek imzası, D-1). Bu yüzden by-alanı boş olan satırları at.
+        if any(not str(r.get(f, "")).strip() for f in by_fields):
+            continue
+        key = tuple(str(r.get(f)) for f in by_fields)
         groups.setdefault(key, []).append(r)
 
     out = []

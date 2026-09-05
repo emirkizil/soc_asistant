@@ -133,7 +133,7 @@ uçtan uca sorgu yaşam döngüsü + rehber uyum tablosu).
 | Sorgu spam'i | Konuşma-scope'lu SPL sonuç cache (TTL 5dk) |
 | Sahte "hepsi temiz" hunt raporu | Tüm playbook'lar fail ise LLM'e çağrı yapılmaz, kullanıcıya net hata gösterilir |
 | Sahte alarm — 0 bulguda "ŞİDDET: YÜKSEK" | Hiç bulgu yoksa LLM'e çağrı yapılmaz, brifing deterministik üretilir; temiz playbook'un varsayılan şiddeti LLM'e hiç gönderilmez |
-| Sessiz yanlış-negatif — bozuk sorgu "tehdit yok"a dönsün (chat) | 0 satırda üst-küme kontrol sorgusu çalışır; omurgada (index+EventCode) olay VARSA sonuç "ŞÜPHELİ BOŞ" işaretlenir, model "tehdit yok" DİYEMEZ, doğru alanla tekrar dener (fail-closed sonuç yorumlama) |
+| Sessiz yanlış-negatif — bozuk sorgu "tehdit yok"a dönsün (chat) | 0 satırda üst-küme kontrol sorgusu çalışır; omurgada (index+EventCode) olay VARSA sonuç "ŞÜPHELİ BOŞ" işaretlenir, model "tehdit yok" DİYEMEZ, doğru alanla tekrar dener (fail-closed sonuç yorumlama). Varlık kontrolü yalnız FİLTRE alanlarını değil `\| stats ... by <alan>` gruplama alanlarını ve `sourcetype` DEĞERİNİ de kapsar — yanlış alan `by`'da ya da uydurma sourcetype'ta olsa bile 0 satır sessizce "temiz"e dönemez |
 | Sessiz yanlış-negatif — playbook bozuk ama "temiz" görünsün (hunt) | Aynı kontrol sorgusu her playbook'a uygulanır; 0 satır + omurgada olay VARSA playbook `unverified` (doğrulanamadı) işaretlenir, "hepsi temiz" brifingi yazılmaz |
 | Cevap metnindeki yıkıcı SPL (kopyala-yapıştır) | Nihai cevaptaki kod blokları taranır; `\|delete`/`outputlookup`/`sendemail` gibi komut içeren blok redakte edilir — guard sadece çalıştırılan değil, GÖSTERİLEN SPL'i de denetler |
 | Uydurma iddia — yanlış alt-teknik / şiddet / aksiyon (halüsinasyon) | Alt-teknik (T1110 → T1110.003), şiddet ve aksiyon önerileri VERİ ŞEKLİNDEN kural tabanlı çıkarılır (`hunting/shapes.py`); LLM yalnızca bu yapılandırılmış sonucu dile çevirir, karar vermez |
@@ -153,7 +153,7 @@ uçtan uca sorgu yaşam döngüsü + rehber uyum tablosu).
 ```bash
 cd backend
 python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
-.venv/Scripts/python -m pytest -v          # 320/320
+.venv/Scripts/python -m pytest -v          # 331/331
 ```
 
 ## Katkı

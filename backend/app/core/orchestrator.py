@@ -31,6 +31,7 @@ from app.security.spl_guard import (
     AST_UNVERIFIED,
     SPLGuard,
     scan_answer_for_dangerous_spl,
+    scan_answer_for_leaked_instructions,
 )
 from app.siem.base import QueryProgress, QueryResult, SIEMAdapter
 from app.siem.schema_discovery import get_cached_schema
@@ -144,6 +145,13 @@ def _user_index_intent_hint(question: str, spl: str) -> str | None:
 _SPINE_KEY_RE = re.compile(
     r"\b(?:index|sourcetype|source|eventcode|earliest|latest)=\S+", re.IGNORECASE)
 
+# Kontrol sorgusu omurgası — sourcetype/source KASITLI hariç. Yanlış sourcetype
+# (D-4: `sourcetype="WinEventLog:Security"`) omurgada kalsaydı base_count=0 olur,
+# 0-sonuç 'genuine' sanılırdı. sourcetype omurgadan çıkarılır ve aşağıda ayrı bir
+# DEĞER kontrolüne tabi tutulur.
+_CONTROL_SPINE_RE = re.compile(
+    r"\b(?:index|eventcode|earliest|latest|host)=\S+", re.IGNORECASE)
+
 
 def _build_control_query(spl: str) -> str | None:
     """0-sonuç doğrulaması için üst-küme sayım sorgusu üretir.
@@ -161,7 +169,7 @@ def _build_control_query(spl: str) -> str | None:
     base = spl.split("|", 1)[0]
     parts: list[str] = re.findall(r"\([^)]*\)", base)        # boolean gruplar aynen
     base_noparen = re.sub(r"\([^)]*\)", " ", base)           # parantezleri çıkar
-    parts += _SPINE_KEY_RE.findall(base_noparen)             # kalan omurga terimleri
+    parts += _CONTROL_SPINE_RE.findall(base_noparen)         # omurga (sourcetype hariç)
 
     if not any("index=" in p.lower() for p in parts):
         return None
@@ -199,6 +207,52 @@ def _base_filter_fields(spl: str) -> list[str]:
     return fields
 
 
+# `... by A, B` grup alanları + eval/stats türevi adları (varlık kontrolünden hariç).
+_BY_RE = re.compile(r"\bby\s+([A-Za-z0-9_,\s]+?)(?:\||$)", re.IGNORECASE)
+_EVAL_ASSIGN_RE = re.compile(r"\beval\s+([A-Za-z0-9_]+)\s*=", re.IGNORECASE)
+_AS_ALIAS_RE = re.compile(r"\bas\s+([A-Za-z0-9_]+)", re.IGNORECASE)
+
+
+def _by_clause_fields(spl: str) -> list[str]:
+    """`| stats ... by A, B` gruplama alanları (omurga/türev adları hariç).
+
+    Yanlış alan `by` içindeyse gerçek Splunk 0 satır döndürür (null-grup ÜRETMEZ,
+    RCA D-1). Bu yüzden by-alanları da FİLTRE alanlarıyla aynı `F=*` varlık
+    kontrolüne girmeli. `eval X=...` ile türetilen (ör. coalesce sonucu) ve
+    `... as X` ile yeniden adlandırılan çıktı adları hariç tutulur — bunlar veride
+    bulunmaz ama beklenen davranıştır.
+    """
+    derived = {m.lower() for m in _EVAL_ASSIGN_RE.findall(spl)}
+    derived.update(m.lower() for m in _AS_ALIAS_RE.findall(spl))
+    derived.add("count")
+    out: list[str] = []
+    for grp in _BY_RE.findall(spl):
+        for f in grp.split(","):
+            f = f.strip()
+            if not f or f.lower() in _SPINE_FIELDS or f.lower() in derived:
+                continue
+            if f not in out:
+                out.append(f)
+    return out
+
+
+# Base search'teki sourcetype DEĞERLERİ (yanlış sourcetype halüsinasyonu — D-4).
+_SOURCETYPE_RE = re.compile(r'\bsourcetype\s*=\s*("[^"]*"|[^\s|()]+)', re.IGNORECASE)
+
+
+def _sourcetype_values(spl: str) -> list[str]:
+    """Base search'te filtrelenen sourcetype değerleri (`*` ve makro hariç)."""
+    base = spl.split("|", 1)[0]
+    out: list[str] = []
+    for raw in _SOURCETYPE_RE.findall(base):
+        val = raw.strip('"')
+        if not val or val == "*" or val.startswith("{"):    # boş / joker / yer tutucu
+            continue
+        if val not in out:
+            out.append(val)
+    return out
+
+
 async def _classify_empty_result(siem: SIEMAdapter, spl: str) -> tuple[str, int | None, list[str]]:
     """0-sonuç sınıflandırması: ('genuine' | 'suspect' | 'unknown', base_count, missing).
 
@@ -221,12 +275,30 @@ async def _classify_empty_result(siem: SIEMAdapter, spl: str) -> tuple[str, int 
 
     spine = control.rsplit("|", 1)[0].strip()                # "search <spine>"
     missing: list[str] = []
-    for f in _base_filter_fields(spl):
+
+    # FİLTRE alanları + `by` gruplama alanları (D-1: yanlış alan `by` içindeyse de
+    # 0 satır olur) — hepsi `F=*` varlık kontrolüne girer.
+    check_fields = list(_base_filter_fields(spl))
+    for f in _by_clause_fields(spl):
+        if f not in check_fields:
+            check_fields.append(f)
+    for f in check_fields:
         probe = f"{spine} {f}=* | stats count as n"          # alan mevcut mu?
         if not siem.regex_guard(probe).allowed:
             continue
         if not await _run_control_count(siem, probe):        # F=* → 0 → alan absent
             missing.append(f)
+
+    # sourcetype DEĞER kontrolü (D-4: yanlış sourcetype halüsinasyonu). Omurgadan
+    # çıkarıldığı için burada değeriyle sınanır: base'de olay VAR ama bu
+    # sourcetype 0 olay eşliyorsa → yanlış sourcetype (şüpheli, gerçek temiz değil).
+    for st in _sourcetype_values(spl):
+        probe = f'{spine} sourcetype="{st}" | stats count as n'
+        if not siem.regex_guard(probe).allowed:
+            continue
+        if not await _run_control_count(siem, probe):
+            missing.append(f"sourcetype={st}")
+
     if missing:
         return "suspect", base_count, missing
     return "genuine", base_count, []                         # alanlar var, değer eşleşmemiş
@@ -339,14 +411,19 @@ async def run_agent(
 
     async def _finalize(answer: str) -> str:
         """Nihai cevap için ortak son işleme: maske geri çevir + yıkıcı SPL
-        redakte et (K-2). Her iki emit noktası (ana döngü + budget recovery)
-        buradan geçer."""
+        redakte et (K-2) + iç talimat sızıntısını temizle (D-2). Her iki emit
+        noktası (ana döngü + budget recovery) buradan geçer."""
         if masker:
             answer = masker.unmask_text(answer)
         answer, removed = scan_answer_for_dangerous_spl(answer)
         if removed:
             await audit(user_id, conversation_id, "answer_spl_redacted",
                         {"commands": removed})
+        answer, leaked = scan_answer_for_leaked_instructions(answer)
+        if leaked:
+            await audit(user_id, conversation_id, "answer_leak_filtered", {})
+            if not answer.strip():          # tüm cevap iç talimattı → nötr fallback
+                answer = "Bu sorgu için paylaşılacak bir bulgu üretilemedi."
         return answer
 
     for _iteration in range(max_iters):
@@ -555,6 +632,12 @@ async def _budget_recovery(llm, system, messages, masker, user_id, conversation_
     answer, removed = scan_answer_for_dangerous_spl(answer)
     if removed:
         await audit(user_id, conversation_id, "answer_spl_redacted", {"commands": removed})
+    # D-2: iç talimat sızıntısı temizliği
+    answer, leaked = scan_answer_for_leaked_instructions(answer)
+    if leaked:
+        await audit(user_id, conversation_id, "answer_leak_filtered", {})
+        if not answer.strip():
+            answer = "Bu sorgu için paylaşılacak bir bulgu üretilemedi."
     await audit(user_id, conversation_id, "budget_recovery_answer", {"length": len(answer)})
     yield Event("answer", {"text": answer})
 
@@ -699,12 +782,12 @@ async def _handle_query(
             # filtre koyuyor. FAIL-CLOSED: 'tehdit yok' YASAK.
             n_txt = f"{base_count} olay" if base_count else "olaylar"
             msg = (
-                "⚠️ SORGU DOĞRULANAMADI — 'tehdit yok' SONUCUNA VARMA. "
-                f"Bu sorgu 0 satır döndürdü, AMA aynı index+EventCode omurgasında "
-                f"{n_txt} VAR ve sorgun VAR OLMAYAN alan(lar)a filtre koyuyor: "
-                f"{', '.join(missing)}. Yani ortamda kayıt YOK değil — yanlış ALAN "
-                "ADI kullandın (muhtemelen eski WinEventLog vs XmlWinEventLog). "
-                "Doğru alanlarla tekrar dene; sessizce 'temiz' rapor verme."
+                "⚠️ SORGU DOĞRULANAMADI. DURUM: bu sorgu 0 satır döndürdü, AMA aynı "
+                f"index+EventCode omurgasında {n_txt} VAR ve sorgu VAR OLMAYAN "
+                f"alan(lar)a/sourcetype'a başvuruyor: {', '.join(missing)}. Yani "
+                "ortamda kayıt YOK değil — yanlış alan adı/sourcetype (muhtemelen "
+                "eski WinEventLog vs XmlWinEventLog). KURAL: 'temiz'/'tehdit yok' "
+                "ÇIKTISI YASAK; doğru alan adlarıyla sorgu yenilenmeli."
             )
             if field_hint:
                 msg += f"\n\nİPUCU: {field_hint}"
@@ -715,15 +798,19 @@ async def _handle_query(
             return
 
         # GERÇEK boş (base'de olay yok YA DA filtre alanları mevcut, değer eşleşmemiş).
+        # NOT: bu metinler tool_result olarak modele döner; DURUM/KURAL kipinde
+        # yazılır (emir kipi değil) — küçük modeller "kullanıcıya şunu söyle" gibi
+        # emir cümlelerini cevaba papağanlıyor (RCA D-2). ÇIKTI kelimesi modelin
+        # ne yazacağını gösterir, "kullanıcıya" hitabı KULLANILMAZ.
         if empty_tracker["count"] >= 2:
-            msg = ("Sorgu yine 0 satır döndürdü (ardışık ikinci boş sonuç) ve alan "
-                   "doğrulaması geçti — bu GERÇEK bir 'kayıt yok'. Yeni sorgu deneme; "
-                   "kullanıcıya durumu net açıkla.")
+            msg = ("DURUM: 0 satır + alan doğrulaması geçti + ardışık ikinci boş "
+                   "sonuç → GERÇEK 'kayıt yok'. KURAL: yeni sorgu üretme. "
+                   "ÇIKTI olarak yaz: bu zaman aralığında ilgili kayıt bulunamadı.")
         else:
-            msg = ("Sorgu 0 satır döndürdü ve alan adları doğru — bu muhtemelen gerçek "
-                   "bir 'kayıt yok'. Yine de bir kez doğrulayabilirsin (zaman aralığını "
-                   "genişlet / alternatif index); o da boşsa kullanıcıya 'bu aralıkta "
-                   "kayıt yok' de.")
+            msg = ("DURUM: 0 satır + alan adları doğru → muhtemelen gerçek 'kayıt "
+                   "yok'. İSTEĞE BAĞLI tek doğrulama: zaman aralığını genişlet ya "
+                   "da alternatif index dene. O da boşsa ÇIKTI: bu zaman aralığında "
+                   "ilgili kayıt bulunamadı.")
         if field_hint:
             msg += f"\n\nİPUCU: {field_hint}"
         yield msg

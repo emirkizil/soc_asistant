@@ -122,6 +122,42 @@ def scan_answer_for_dangerous_spl(text: str) -> tuple[str, list[str]]:
     return cleaned, sorted(removed)
 
 
+# Sistem prompt talimatının cevaba sızma kalıpları (RCA D-2). Küçük modeller
+# ("kullanıcıya şu mesajı gönder...", "kullanıcı ... belirtti") iç talimatı
+# cevap metni olarak yazabiliyor; bu satırlar kullanıcıya gösterilmeden atılır.
+# DİKKAT: "kullanıcıya şunu ÖNER" gibi MEŞRU şablonlar (auto-scan yönlendirmesi)
+# kasten hariç — yalnızca söyle/ilet/gönder/açıkla/de/yaz emir fiilleri hedeflenir.
+_LEAK_PATTERNS = [
+    re.compile(r"kullanıcıya\s+(?:\S+\s+){0,3}?(?:söyle|ilet|gönder|açıkla|de\b|yaz)",
+               re.IGNORECASE),
+    re.compile(r"kullanıcıya\s+(?:şu\s+)?mesaj", re.IGNORECASE),
+    re.compile(r"\b(?:kullanıcı|model|asistan)\b[^.!?\n]*\bbelirt(?:ti|miş)",
+               re.IGNORECASE),
+    re.compile(r"yeni\s+sorgu\s+deneme", re.IGNORECASE),
+    re.compile(r"şu\s+mesajı\s+(?:gönder|ilet|yaz)", re.IGNORECASE),
+]
+
+
+def scan_answer_for_leaked_instructions(text: str) -> tuple[str, bool]:
+    """İç talimat sızıntısını cevaptan temizler (fail-closed sunum katmanı, D-2).
+
+    Satır bazında çalışır: bir satır sızıntı kalıbıyla eşleşirse TAMAMEN atılır
+    (iç monolog genelde kendi paragrafındadır). Meşru içerik dokunulmadan kalır.
+    Döner: (temizlenmiş_metin, sızıntı_bulundu_mu).
+    """
+    if not text:
+        return text, False
+    leaked = False
+    kept: list[str] = []
+    for line in text.split("\n"):
+        if any(p.search(line) for p in _LEAK_PATTERNS):
+            leaked = True
+            continue
+        kept.append(line)
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return cleaned, leaked
+
+
 def check_query(spl: str) -> GuardVerdict:
     warnings: list[str] = []
     stripped = spl.strip()
